@@ -467,9 +467,9 @@ function TextInput({ node, onAnswer, disabled }: Props) {
   })()
 
   const inboundType = node.input?.inbound_type ?? ''
-  const isPhone = ['phone', 'tel', 'mobile'].includes(inboundType)
+  const isPhone = /phone|mobile|tel/i.test(inboundType)
   const inputType = inboundType === 'number' ? 'number'
-    : inboundType === 'email' ? 'email'
+    : /email/i.test(inboundType) ? 'email'
     : isPhone ? 'tel'
     : 'text'
 
