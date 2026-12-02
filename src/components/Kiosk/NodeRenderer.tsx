@@ -466,15 +466,17 @@ function TextInput({ node, onAnswer, disabled }: Props) {
     return ''
   })()
 
-  const inputType =
-    node.input?.inbound_type === 'number' ? 'number'
-    : node.input?.inbound_type === 'email' ? 'email'
+  const inboundType = node.input?.inbound_type ?? ''
+  const isPhone = ['phone', 'tel', 'mobile'].includes(inboundType)
+  const inputType = inboundType === 'number' ? 'number'
+    : inboundType === 'email' ? 'email'
+    : isPhone ? 'tel'
     : 'text'
 
   const submit = () => {
     if (value.trim()) onAnswer({ type: 'text', value: value.trim() })
   }
-  const numeric = inputType === 'number'
+  const numeric = inputType === 'number' || isPhone
   const onPadKey = (k: string) => {
     if (k === 'done') submit()
     else if (k === 'back') setValue(v => v.slice(0, -1))
@@ -523,9 +525,29 @@ function TextInput({ node, onAnswer, disabled }: Props) {
   )
 }
 
+// ── Single-option: auto-submits after 2.5 s (needs its own component for hooks) ──
+function SingleOptionInput({ node, onAnswer, disabled }: Props) {
+  const opt = node.input!.options![0]
+  const submit = useCallback(() => onAnswer({ type: 'option', option_id: opt.id, label: opt.label }), [opt.id, opt.label, onAnswer])
+  useEffect(() => {
+    if (disabled) return
+    const t = setTimeout(submit, 2500)
+    return () => clearTimeout(t)
+  }, [submit, disabled])
+  return (
+    <div className="kiosk-options-wrap">
+      {node.error && <p className="k-node-error">{node.error.message}</p>}
+      <button className="k-single-opt" onClick={submit} disabled={disabled}>{opt.label}</button>
+    </div>
+  )
+}
+
 // ── question_options ─────────────────────────────────────────────────────────
 function OptionsInput({ node, onAnswer, disabled }: Props) {
   const options = node.input?.options ?? []
+
+  if (options.length === 1) return <SingleOptionInput node={node} onAnswer={onAnswer} disabled={disabled} />
+
   // All options on one screen, no pages: two columns, three when there are more than 12.
   // With more than 5 options the cards get slightly shorter.
   const pageOpts = options
@@ -538,22 +560,6 @@ function OptionsInput({ node, onAnswer, disabled }: Props) {
     if (pressedId) return
     setPressedId(opt.id)
     setTimeout(() => onAnswer({ type: 'option', option_id: opt.id, label: opt.label }), 220)
-  }
-
-  if (options.length === 1) {
-    const opt = options[0]
-    return (
-      <div className="kiosk-options-wrap">
-        {node.error && <p className="k-node-error">{node.error.message}</p>}
-        <button
-          className="k-single-opt"
-          onClick={() => onAnswer({ type: 'option', option_id: opt.id, label: opt.label })}
-          disabled={disabled}
-        >
-          {opt.label}
-        </button>
-      </div>
-    )
   }
 
   return (
@@ -867,14 +873,6 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
     }
   }, [initialGuidance])
 
-  const retake = useCallback(() => {
-    if (capturedUrl) URL.revokeObjectURL(capturedUrl)
-    setCapturedUrl(null)
-    setCapturedFile(null)
-    setRetakeCount(c => c + 1)
-    startCamera()
-  }, [capturedUrl, startCamera])
-
   // ── Live detection: FACE ──
   useEffect(() => {
     if ((phase !== 'scanning' && phase !== 'countdown') || isIdCapture) return
@@ -997,6 +995,16 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
     const t = setTimeout(capturePhoto, 600)
     return () => clearTimeout(t)
   }, [phase, capturePhoto])
+
+  // Auto-submit 1.5 s after a good capture — no need for manual "Use This"
+  useEffect(() => {
+    if (phase !== 'captured' || !capturedFile || !capturedUrl) return
+    const t = setTimeout(() => {
+      setPhase('submitted')
+      onAnswer({ type: 'file', file: capturedFile, previewUrl: capturedUrl })
+    }, 1500)
+    return () => clearTimeout(t)
+  }, [phase, capturedFile, capturedUrl, onAnswer])
 
   const maxMb = node.input?.max_file_size_mb ?? 10
 
@@ -1130,36 +1138,15 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
       {phase === 'analyzing' && <div className="camera-analyze-bar" />}
 
       {phase === 'captured' && (
-        <>
-          <div className="capture-tick-overlay">
-            <svg className="capture-tick-svg" viewBox="0 0 60 60">
-              <circle cx="30" cy="30" r="28" stroke="#1A6BB0" strokeWidth="2.5"
-                fill="rgba(26,107,176,.18)" />
-              <path d="M18 30 L27 39 L42 21"
-                stroke="#1A6BB0" strokeWidth="3" strokeLinecap="round"
-                strokeLinejoin="round" fill="none" />
-            </svg>
-          </div>
-          <div className="camera-confirm-bar">
-            {retakeCount < MAX_RETAKES
-              ? <button className="camera-confirm-retake" onClick={retake} disabled={disabled}>
-                  Retake ({MAX_RETAKES - retakeCount} left)
-                </button>
-              : <span className="camera-confirm-retake-exhausted">No more retakes</span>
-            }
-            <button
-              className="camera-confirm-use"
-              onClick={() => {
-                if (!capturedFile || !capturedUrl) return
-                setPhase('submitted')
-                onAnswer({ type: 'file', file: capturedFile, previewUrl: capturedUrl })
-              }}
-              disabled={disabled}
-            >
-              Use This
-            </button>
-          </div>
-        </>
+        <div className="capture-tick-overlay">
+          <svg className="capture-tick-svg" viewBox="0 0 60 60">
+            <circle cx="30" cy="30" r="28" stroke="#1A6BB0" strokeWidth="2.5"
+              fill="rgba(26,107,176,.18)" />
+            <path d="M18 30 L27 39 L42 21"
+              stroke="#1A6BB0" strokeWidth="3" strokeLinecap="round"
+              strokeLinejoin="round" fill="none" />
+          </svg>
+        </div>
       )}
 
       {phase === 'fallback' && (

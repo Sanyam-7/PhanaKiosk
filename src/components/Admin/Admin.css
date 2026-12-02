@@ -1,24 +1,24 @@
-/* ── Admin design tokens (warm pastel, matches kiosk theme) ─────────────────── */
+/* ── Admin design tokens (kiosk blue palette) ────────────────────────────────── */
 .admin-panel {
-  --a-bg:          #FAF8F5;
+  --a-bg:          #F3F7FC;
   --a-card:        #FFFFFF;
-  --a-header-bg:   #F5F2EE;
-  --a-text:        #1C1917;
-  --a-text-dim:    #78716C;
-  --a-text-faint:  #A8A29E;
-  --a-accent:      #7BAE8B;
-  --a-accent-dark: #5A8C6B;
-  --a-accent-glow: rgba(123,174,139,.12);
-  --a-rose:        #C87B74;
-  --a-rose-bg:     #FDF0EF;
-  --a-stone:       #C8BFB0;
-  --a-border:      #E2DDD7;
-  --a-border-2:    #D0C9C0;
+  --a-header-bg:   #E6EEF7;
+  --a-text:        #0D1D3A;
+  --a-text-dim:    #3B5278;
+  --a-text-faint:  #7891AF;
+  --a-accent:      #1A6BB0;
+  --a-accent-dark: #115293;
+  --a-accent-glow: rgba(26,107,176,.12);
+  --a-rose:        #C0392B;
+  --a-rose-bg:     #FEF2F2;
+  --a-stone:       #A8BACD;
+  --a-border:      #C8D8EA;
+  --a-border-2:    #A8BACD;
   --a-mono:        ui-monospace, 'Cascadia Code', Consolas, monospace;
   --a-sans:        'DM Sans', system-ui, sans-serif;
-  --a-shadow-sm:   0 1px 3px rgba(28,25,23,.06), 0 1px 2px rgba(28,25,23,.04);
-  --a-shadow:      0 4px 12px rgba(28,25,23,.07), 0 2px 4px rgba(28,25,23,.04);
-  --a-shadow-lg:   0 12px 32px rgba(28,25,23,.10), 0 4px 8px rgba(28,25,23,.05);
+  --a-shadow-sm:   0 1px 3px rgba(13,29,58,.06), 0 1px 2px rgba(13,29,58,.04);
+  --a-shadow:      0 4px 12px rgba(13,29,58,.08), 0 2px 4px rgba(13,29,58,.04);
+  --a-shadow-lg:   0 12px 32px rgba(13,29,58,.10), 0 4px 8px rgba(13,29,58,.05);
 }
 
 /* ── Panel layout ───────────────────────────────────────────────────────────── */
@@ -354,9 +354,9 @@
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.02em;
-  background: #FDF6EC;
-  color: #A06820;
-  border: 1px solid #F0D9A8;
+  background: rgba(26,107,176,.08);
+  color: var(--a-accent-dark);
+  border: 1px solid rgba(26,107,176,.25);
 }
 
 .admin-panel .badge-revoked {
@@ -488,9 +488,9 @@
 .warning-text {
   font-size: 12px;
   font-weight: 500;
-  color: #8A5E1A;
-  background: #FDF6EC;
-  border: 1px solid #F0D9A8;
+  color: var(--a-accent-dark);
+  background: rgba(26,107,176,.06);
+  border: 1px solid rgba(26,107,176,.2);
   border-radius: 8px;
   padding: 10px 13px;
   margin-bottom: 14px;

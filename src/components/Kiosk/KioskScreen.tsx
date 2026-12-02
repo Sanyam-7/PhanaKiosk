@@ -159,7 +159,7 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
     processedGenRef.current = nodesGenRef.current
     const showNext = () => {
       if (!nodes.length) return
-      const botText = nodes.flatMap(n => n.messages.map(m => m.text)).filter(Boolean).join(' ')
+      const botText = nodes.flatMap(n => n.messages.map(m => m.text)).filter(Boolean).join('\n')
       if (botText) setCurrentBotText(botText)
       else setTypewriterDone(true)
       if (nodes.some(n => n.type === 'end')) setPendingFinal(true)
@@ -531,11 +531,13 @@ useEffect(() => {
             {currentBotText && (
               <div className="typewriter-wrap">
                 <p className="typewriter-text" aria-label={currentBotText}>
-                  {splitWords(currentBotText).map((w, i) => (
-                    <span key={i} aria-hidden="true">
-                      <span className={`tw-word${i < wordsShown ? ' is-in' : ''}`}>{w}</span>{' '}
-                    </span>
-                  ))}
+                  {splitWords(currentBotText).map((w, i) =>
+                    w === '\n'
+                      ? <br key={i} aria-hidden="true" />
+                      : <span key={i} aria-hidden="true">
+                          <span className={`tw-word${i < wordsShown ? ' is-in' : ''}`}>{w}</span>{' '}
+                        </span>
+                  )}
                 </p>
               </div>
             )}
@@ -669,7 +671,12 @@ function extractMessage(err: unknown): string {
 
 // ── Word-by-word helpers ─────────────────────────────────────────────────────
 function splitWords(text: string): string[] {
-  return text.trim().split(/\s+/).filter(Boolean)
+  const tokens: string[] = []
+  for (const line of text.split('\n')) {
+    if (tokens.length) tokens.push('\n')
+    tokens.push(...line.trim().split(/\s+/).filter(Boolean))
+  }
+  return tokens
 }
 
 // ~45 ms per character (close to the old typewriter pace), with a floor and a ceiling
