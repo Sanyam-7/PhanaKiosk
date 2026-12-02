@@ -8,14 +8,14 @@
 
 /* ── Header / Banner ────────────────────────────────────────────────────────── */
 .banner {
-  background: #1C1917;   /* warm charcoal, matches kiosk --k-text */
+  background: #EEF4FB;
   padding: 0 24px;
   height: 52px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-shrink: 0;
-  box-shadow: 0 1px 0 rgba(255,255,255,.04);
+  box-shadow: 0 1px 0 #C8D8EA;
   z-index: 100;
   position: relative;
 }
@@ -29,7 +29,7 @@
 .banner-logo {
   width: 28px;
   height: 28px;
-  background: linear-gradient(145deg, #5A8C6B, #7BAE8B);  /* sage green */
+  background: linear-gradient(145deg, #115293, #1A6BB0);
   border-radius: 8px;
   display: flex;
   align-items: center;
@@ -44,7 +44,7 @@
 .banner-title {
   font-size: 14px;
   font-weight: 500;
-  color: #E7E2DB;   /* --k-border warm off-white */
+  color: #0D1D3A;
   letter-spacing: -0.01em;
 }
 
@@ -52,9 +52,9 @@
   appearance: none !important;
   display: inline-block !important;
   width: auto !important;
-  background: rgba(255,255,255,.08) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%23A8A29E'/%3E%3C/svg%3E") no-repeat right 8px center !important;
-  border: 1px solid rgba(255,255,255,.15) !important;
-  color: #E7E2DB !important;
+  background: rgba(26,107,176,.05) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%237891AF'/%3E%3C/svg%3E") no-repeat right 8px center !important;
+  border: 1px solid #C8D8EA !important;
+  color: #0D1D3A !important;
   font-size: 11px !important;
   font-weight: 600 !important;
   letter-spacing: 0.06em;
@@ -67,17 +67,17 @@
   line-height: 1;
   box-shadow: none !important;
 }
-.env-selector:hover { background-color: rgba(255,255,255,.13) !important; }
-.env-selector:focus { border-color: rgba(255,255,255,.3) !important; box-shadow: none !important; }
-.env-selector option { background: #1C1917; color: #E7E2DB; text-transform: none; }
+.env-selector:hover { background-color: rgba(0,0,0,.07) !important; }
+.env-selector:focus { border-color: #1A6BB0 !important; box-shadow: none !important; }
+.env-selector option { background: #EEF4FB; color: #0D1D3A; text-transform: none; }
 
 .banner-env {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  background: rgba(255,255,255,.06);
-  border: 1px solid rgba(255,255,255,.1);
-  color: #A8A29E;   /* warm muted, matches --k-text-faint */
+  background: rgba(26,107,176,.06);
+  border: 1px solid #C8D8EA;
+  color: #3B5278;
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.08em;
@@ -92,7 +92,7 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #7BAE8B;   /* sage green, matches --k-accent */
+  background: #1A6BB0;
   animation: pulse-dot 2s ease-in-out infinite;
 }
 
@@ -106,16 +106,16 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  background: rgba(255,255,255,.04);
+  background: rgba(26,107,176,.04);
   padding: 4px;
   border-radius: var(--cf-radius);
-  border: 1px solid rgba(200,191,176,.12);   /* warm border */
+  border: 1px solid #C8D8EA;
 }
 
 .banner nav button {
   background: transparent;
   border: none;
-  color: #78716C;   /* --k-text-dim warm */
+  color: #7891AF;
   padding: 4px 14px;
   border-radius: 6px;
   cursor: pointer;
@@ -126,13 +126,13 @@
 }
 
 .banner nav button:hover:not(.active) {
-  color: #C8BFB0;   /* --k-stone */
-  background: rgba(255,255,255,.06);
+  color: #0D1D3A;
+  background: rgba(26,107,176,.06);
 }
 
 .banner nav button.active {
-  background: rgba(123,174,139,.18);   /* sage green tint */
-  color: #7BAE8B;
+  background: rgba(26,107,176,.14);
+  color: #1A6BB0;
   font-weight: 600;
 }
 

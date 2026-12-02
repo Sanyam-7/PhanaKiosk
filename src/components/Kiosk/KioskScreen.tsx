@@ -1,15 +1,43 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
+
+// ── Kokoro TTS singleton (browser-local, no API calls) ───────────────────────
+let _kokoroTts: { generate: (text: string, opts: { voice: string }) => Promise<{ toBlob: () => Blob }> } | null = null
+let _kokoroPromise: Promise<typeof _kokoroTts> | null = null
+// ponytail: simple blob cache, unbounded — clear on page reload, fine for kiosk use
+const _audioCache = new Map<string, Blob>()
+
+function getKokoroTts() {
+  if (_kokoroTts) return Promise.resolve(_kokoroTts)
+  if (_kokoroPromise) return _kokoroPromise
+  _kokoroPromise = (async () => {
+    try {
+      // eslint-disable-next-line @typescript-eslint/ban-ts-comment
+      // @ts-ignore
+      const { KokoroTTS } = await import(/* @vite-ignore */ 'https://cdn.jsdelivr.net/npm/kokoro-js/+esm')
+      _kokoroTts = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', { dtype: 'q8' })
+      return _kokoroTts
+    } catch {
+      return null
+    }
+  })()
+  return _kokoroPromise
+}
+
 import * as api from '../../api'
 import { storage } from '../../storage'
-import type { SessionNode, RequestLog } from '../../types'
-import NodeRenderer, { type AnswerPayload } from './NodeRenderer'
+import type { SessionNode, SessionEnvelope, RequestLog } from '../../types'
+import NodeRenderer, { FaceScanLoader, type AnswerPayload } from './NodeRenderer'
 import './Kiosk.css'
+
+// Kick off model download immediately — by the time the first message arrives it's (partially) warm
+getKokoroTts()
 
 type Screen = 'welcome' | 'loading' | 'flow' | 'ended' | 'error'
 type HistoryItem = { role: 'bot' | 'user'; text: string; imageUrl?: string; fileMime?: string; fileName?: string }
 
-const IDLE_TIMEOUT_MS  = 60_000
-const COUNTDOWN_START  = 10
+const IDLE_TIMEOUT_MS  = 150_000
+const COUNTDOWN_START  = 30
+const SCAN_FINISH_MS   = 1000   // how long the completed face-check (full ring, all ticks) stays before the next step
 const ARC_CIRCUMFERENCE = 2 * Math.PI * 24  // r=24 on 56×56 SVG
 
 function answerText(a: AnswerPayload): string {
@@ -18,20 +46,33 @@ function answerText(a: AnswerPayload): string {
   return '📷 Photo captured'
 }
 
-export default function KioskScreen({ logs }: { logs: RequestLog[] }) {
+export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
   const [screen, setScreen]             = useState<Screen>('welcome')
   const [nodes, setNodes]               = useState<SessionNode[]>([])
   const [errorMsg, setErrorMsg]         = useState('')
   const [countdown, setCountdown]       = useState<number | null>(null)
-  const [inspectorOpen, setInspectorOpen] = useState(false)
+  const [historyOpen, setHistoryOpen]    = useState(false)
   const [submitting, setSubmitting]     = useState(false)
 
   // typewriter + history
   const [history, setHistory]             = useState<HistoryItem[]>([])
   const [currentBotText, setCurrentBotText] = useState('')
-  const [typed, setTyped]                 = useState('')
+  const [wordsShown, setWordsShown]       = useState(0)
   const [typewriterDone, setTypewriterDone] = useState(true)
   const [pendingFinal, setPendingFinal]   = useState(false)
+  const [scanPhotoUrl, setScanPhotoUrl]   = useState<string | null>(null)  // face photo being checked
+  const [scanDone, setScanDone]           = useState(false)                 // answer arrived: finish the loader
+  const [endText, setEndText]             = useState('')                    // last message, shown on the Thank-you page
+  const lastBotTextRef                    = useRef('')
+  useEffect(() => { if (currentBotText) lastBotTextRef.current = currentBotText }, [currentBotText])
+  const scanRef                           = useRef<string | null>(null)
+  const scanFinishTimer                   = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => { scanRef.current = scanPhotoUrl }, [scanPhotoUrl])
+  const clearScan = useCallback(() => {
+    clearTimeout(scanFinishTimer.current)
+    setScanPhotoUrl(null)
+    setScanDone(false)
+  }, [])
 
   // Each real API response increments nodesGen; processedGen tracks the last one
   // the bot-message effect already handled. This fires on every new response
@@ -55,6 +96,8 @@ export default function KioskScreen({ logs }: { logs: RequestLog[] }) {
   }, [])
 
   const resetToWelcome = useCallback(async () => {
+    clearInterval(endResetTimer.current)   // stop the Thank-you countdown too
+    clearScan()
     clearCountdown()
     clearTimeout(idleTimer.current)
     const sess = storage.getSession()
@@ -66,11 +109,12 @@ export default function KioskScreen({ logs }: { logs: RequestLog[] }) {
     setHistory(h => { h.forEach(i => i.imageUrl && URL.revokeObjectURL(i.imageUrl)); return [] })
     storage.clearHistory()
     setCurrentBotText('')
-    setTyped('')
+    setWordsShown(0)
     setTypewriterDone(true)
     setPendingFinal(false)
+    setEndText('')
     setScreen('welcome')
-  }, [clearCountdown])
+  }, [clearCountdown, clearScan])
 
   const startCountdown = useCallback(() => {
     countdownRef.current = COUNTDOWN_START
@@ -112,103 +156,97 @@ export default function KioskScreen({ logs }: { logs: RequestLog[] }) {
   useEffect(() => {
     if (processedGenRef.current >= nodesGenRef.current) return
     processedGenRef.current = nodesGenRef.current
-    if (!nodes.length) return
-    const botText = nodes.flatMap(n => n.messages.map(m => m.text)).filter(Boolean).join(' ')
-    if (botText) setCurrentBotText(botText)
-    else setTypewriterDone(true)
-    if (nodes.some(n => n.type === 'end')) setPendingFinal(true)
+    const showNext = () => {
+      if (!nodes.length) return
+      const botText = nodes.flatMap(n => n.messages.map(m => m.text)).filter(Boolean).join(' ')
+      if (botText) setCurrentBotText(botText)
+      else setTypewriterDone(true)
+      if (nodes.some(n => n.type === 'end')) setPendingFinal(true)
+    }
+    // Face check finished: let the ring complete and the last tick show, then move on
+    if (scanRef.current) {
+      setScanDone(true)
+      clearTimeout(scanFinishTimer.current)
+      scanFinishTimer.current = setTimeout(() => {
+        setScanPhotoUrl(null)
+        setScanDone(false)
+        showNext()
+      }, SCAN_FINISH_MS)
+      return
+    }
+    showNext()
   }, [nodes])
+  useEffect(() => () => clearTimeout(scanFinishTimer.current), [])
 
-  // ── Typewriter + TTS ─────────────────────────────────────────────────────
-  // useEffect(() => {
-  //   if (!currentBotText) return
-  //   setTyped('')
-  //   setTypewriterDone(false)
+  // ── Word-by-word reveal + Kokoro TTS (synced) ─────────────────────────────────────
+  useEffect(() => {
+    if (!currentBotText) return
+    setWordsShown(0)
+    setTypewriterDone(false)
 
-  //   window.speechSynthesis?.cancel()
-  //   const utt = new SpeechSynthesisUtterance(currentBotText)
-  //   window.speechSynthesis?.speak(utt)
+    let cancelled = false
+    let audioEl: HTMLAudioElement | null = null
+    let audioUrl: string | null = null
+    let twTimer: ReturnType<typeof setTimeout> | null = null
+    let started = false
 
-  //   let i = 0
-  //   const timer = setInterval(() => {
-  //     i++
-  //     setTyped(currentBotText.slice(0, i))
-  //     if (i >= currentBotText.length) {
-  //       clearInterval(timer)
-  //       setTypewriterDone(true)
-  //     }
-  //   }, 38)
-
-  //   return () => {
-  //     clearInterval(timer)
-  //     window.speechSynthesis?.cancel()
-  //   }
-  // }, [currentBotText])
-
-  // ── Typewriter + TTS ─────────────────────────────────────────────────────
-useEffect(() => {
-  if (!currentBotText) return
-  setTyped('')
-  setTypewriterDone(false)
-
-  const synth = window.speechSynthesis
-  let fallbackTimer: ReturnType<typeof setInterval> | undefined
-  let boundaryCheck: ReturnType<typeof setTimeout> | undefined
-  let gotBoundary = false
-  let cancelled = false
-
-  const finish = () => {
-    if (cancelled) return
-    clearInterval(fallbackTimer)
-    setTyped(currentBotText)
-    setTypewriterDone(true)
-  }
-
-  const startFallback = () => {
-    if (fallbackTimer) return
-    let i = 0
-    fallbackTimer = setInterval(() => {
-      i++
-      setTyped(currentBotText.slice(0, i))
-      if (i >= currentBotText.length) finish()
-    }, 38)
-  }
-
-  if (!synth) {
-    startFallback()
-  } else {
-    synth.cancel()
-    const utt = new SpeechSynthesisUtterance(currentBotText)
-    // utt.rate = 1.0   // adjust voice speed here if needed
-
-    utt.onboundary = (e: SpeechSynthesisEvent) => {
-      if (e.name && e.name !== 'word') return
-      gotBoundary = true
-      const rest = currentBotText.slice(e.charIndex)
-      const m = rest.match(/^\S+/)
-      const end = e.charIndex + (m ? m[0].length : 1)
-      setTyped(currentBotText.slice(0, end))
-    }
-    utt.onend = finish
-    utt.onerror = () => {
-      if (!gotBoundary) startFallback()
-      else finish()
+    // Words appear one by one (soft fade-up), paced roughly to speech: longer words wait longer.
+    const words = splitWords(currentBotText)
+    const startTypewriter = () => {
+      if (started || cancelled) return
+      started = true
+      let i = 0
+      const next = () => {
+        if (cancelled) return
+        i++
+        setWordsShown(i)
+        if (i >= words.length) { setTypewriterDone(true); return }
+        twTimer = setTimeout(next, wordDelay(words[i - 1]))
+      }
+      next()
     }
 
-    synth.speak(utt)
+    // If model is already warm use a short fence; cold load keeps the full 800ms grace
+    const fallback = setTimeout(startTypewriter, _kokoroTts ? 50 : 800)
 
-    boundaryCheck = setTimeout(() => {
-      if (!gotBoundary && !cancelled) startFallback()
-    }, 600)
-  }
+    const speakWithBrowser = () => {
+      if (cancelled) return
+      clearTimeout(fallback)
+      window.speechSynthesis?.cancel()
+      const utt = new SpeechSynthesisUtterance(currentBotText)
+      utt.rate = 0.95
+      window.speechSynthesis?.speak(utt)
+      startTypewriter()
+    }
 
-  return () => {
-    cancelled = true
-    clearInterval(fallbackTimer)
-    clearTimeout(boundaryCheck)
-    synth?.cancel()
-  }
-}, [currentBotText])
+    getKokoroTts().then(async tts => {
+      if (cancelled) return
+      if (!tts) { speakWithBrowser(); return }
+      try {
+        let blob = _audioCache.get(currentBotText)
+        if (!blob) {
+          const audio = await tts.generate(currentBotText, { voice: 'af_heart' })
+          blob = audio.toBlob()
+          _audioCache.set(currentBotText, blob)
+        }
+        if (cancelled) return
+        audioUrl = URL.createObjectURL(blob)
+        audioEl = new Audio(audioUrl)
+        clearTimeout(fallback)
+        audioEl.play().catch(() => {})
+        startTypewriter()
+      } catch { speakWithBrowser() }
+    })
+
+    return () => {
+      cancelled = true
+      clearTimeout(fallback)
+      if (twTimer) clearTimeout(twTimer)
+      audioEl?.pause()
+      if (audioUrl) URL.revokeObjectURL(audioUrl)
+      window.speechSynthesis?.cancel()
+    }
+  }, [currentBotText])
 
   // ── Scroll history to bottom ─────────────────────────────────────────────
   useEffect(() => {
@@ -220,6 +258,7 @@ useEffect(() => {
 
   // ── Trigger end after typewriter finishes ────────────────────────────────
   const triggerEnded = useCallback(() => {
+    setEndText(lastBotTextRef.current)
     setScreen('ended')
     let n = COUNTDOWN_START
     setCountdown(n)
@@ -233,7 +272,7 @@ useEffect(() => {
         setHistory(h => { h.forEach(i => i.imageUrl && URL.revokeObjectURL(i.imageUrl)); return [] })
         storage.clearHistory()
         setCurrentBotText('')
-        setTyped('')
+        setWordsShown(0)
         setCountdown(null)
         setScreen('welcome')
       }
@@ -242,7 +281,7 @@ useEffect(() => {
 
   useEffect(() => () => clearInterval(endResetTimer.current), [])
 
-const END_MESSAGE_DELAY_MS = 3000  // keep with the other constants at the top of the file
+const END_MESSAGE_DELAY_MS = 1200  // the last message is repeated on the Thank-you page, so move on sooner (was 3000)
 
 useEffect(() => {
   if (typewriterDone && pendingFinal) {
@@ -253,6 +292,9 @@ useEffect(() => {
     return () => clearTimeout(t)
   }
 }, [typewriterDone, pendingFinal, triggerEnded])
+
+  // ── Pre-warm Kokoro on mount so model is ready before first bot message ──
+  useEffect(() => { getKokoroTts() }, [])
 
   // ── On mount: restore session ────────────────────────────────────────────
   useEffect(() => {
@@ -284,11 +326,14 @@ useEffect(() => {
       setScreen('error')
       return
     }
+    clearScan()
+    lastBotTextRef.current = ''
+    setEndText('')
     setScreen('loading')
     setHistory([])
     storage.clearHistory()
     setCurrentBotText('')
-    setTyped('')
+    setWordsShown(0)
     setTypewriterDone(true)
     setPendingFinal(false)
     try {
@@ -308,7 +353,7 @@ useEffect(() => {
       setErrorMsg(extractMessage(err))
       setScreen('error')
     }
-  }, [])
+  }, [clearScan])
 
   // ── Send answer ──────────────────────────────────────────────────────────
   const sendAnswer = useCallback(async (answer: AnswerPayload, key: string, retry = 0) => {
@@ -339,6 +384,7 @@ useEffect(() => {
         setTimeout(() => sendAnswer(answer, key, retry + 1), 500)
         return
       }
+      clearScan()
       if (code === 'file_too_large' || code === 'invalid_file') {
         // Recoverable: show error on the active node, don't leave the flow screen.
         // The backend has already incremented its retry counter; the node stays
@@ -349,6 +395,7 @@ useEffect(() => {
           return [...prev.slice(0, -1), { ...last, error: { code: code ?? 'file_too_large', message: extractMessage(err) } }]
         })
         setTypewriterDone(true)
+        clearScan()
         return
       }
       if (code === 'invalid_option_id') {
@@ -377,7 +424,29 @@ useEffect(() => {
     } finally {
       setSubmitting(false)
     }
-  }, [triggerEnded])
+  }, [triggerEnded, clearScan])
+
+  // ── Session moved on without a tap here (file uploaded from the phone) ─────
+  const onAdvance = useCallback((env: SessionEnvelope) => {
+    const botEntry = currentBotText ? { role: 'bot' as const, text: currentBotText } : null
+    setHistory(h => {
+      const updated = [...h, ...(botEntry ? [botEntry] : []), { role: 'user' as const, text: 'File uploaded from phone' }]
+      storage.setHistory(updated)
+      return updated
+    })
+    setCurrentBotText('')
+    setWordsShown(0)
+    setTypewriterDone(false)
+    nodesGenRef.current++
+    setNodes(env.nodes)
+    if (env.is_final) setPendingFinal(true)
+  }, [currentBotText])
+
+  // ── Active input node ────────────────────────────────────────────────────
+  const activeInputNode = nodes
+    .slice()
+    .reverse()
+    .find(n => ['question_text', 'question_options', 'question_capture'].includes(n.type)) ?? null
 
   const onAnswer = useCallback((answer: AnswerPayload) => {
     // push current bot message + user answer to history
@@ -392,35 +461,19 @@ useEffect(() => {
       storage.setHistory(updated)
       return updated
     })
+    // Same rule NodeRenderer uses: camera capture that is not an ID card = face
+    const ct = activeInputNode?.input?.capture_type
+    const isFaceCapture = activeInputNode?.type === 'question_capture' && !!ct && ct !== 'file' && ct !== 'id'
+    setScanPhotoUrl(answer.type === 'file' && isFaceCapture ? (fileUrl ?? null) : null)
     setCurrentBotText('')
-    setTyped('')
+    setWordsShown(0)
     setTypewriterDone(false)
     idempotencyKey.current = crypto.randomUUID()
     pendingAnswer.current = answer
     sendAnswer(answer, idempotencyKey.current)
-  }, [currentBotText, sendAnswer])
-
-  // ── Active input node ────────────────────────────────────────────────────
-  const activeInputNode = nodes
-    .slice()
-    .reverse()
-    .find(n => ['question_text', 'question_options', 'question_capture'].includes(n.type)) ?? null
+  }, [currentBotText, sendAnswer, activeInputNode])
 
   const isIdle = countdown !== null && screen === 'flow'
-
-  // ── Inspector helpers ────────────────────────────────────────────────────
-  const statusClass = (status: number | null) => {
-    if (!status) return 'status-pending'
-    if (status >= 500) return 'status-5xx'
-    if (status >= 400) return 'status-4xx'
-    return 'status-2xx'
-  }
-
-  const truncate = (v: unknown) => {
-    if (v === undefined) return ''
-    const s = typeof v === 'string' ? v : JSON.stringify(v)
-    return s.length > 300 ? s.slice(0, 300) + '…' : s
-  }
 
   // ── Render ───────────────────────────────────────────────────────────────
   return (
@@ -429,13 +482,13 @@ useEffect(() => {
       {/* progress bar */}
       {(screen === 'loading' || submitting) && <div className="kiosk-progress" />}
 
-      {/* inspector toggle */}
+      {/* history toggle */}
       <button
-        className="inspector-toggle"
-        onClick={() => setInspectorOpen(o => !o)}
-        aria-label={inspectorOpen ? 'Close logs' : 'Open logs'}
+        className="history-toggle"
+        onClick={() => setHistoryOpen(o => !o)}
+        aria-label={historyOpen ? 'Close history' : 'View history'}
       >
-        {inspectorOpen ? '✕ Logs' : '☰ Logs'}
+        {historyOpen ? '✕ History' : '☰ History'}
       </button>
 
       {/* Start new session — visible mid-flow so staff can reset for next user */}
@@ -453,13 +506,10 @@ useEffect(() => {
       {screen === 'welcome' && (
         <div className="kiosk-welcome">
           <div className="welcome-card">
-            <h1 className="welcome-headline">Hello.<br />Let's begin.</h1>
-            <p className="welcome-sub">Touch the button below to start your check-in.</p>
-            <button className="kiosk-begin-btn" onClick={startFlow}>
-              Begin
-              <svg width="16" height="16" viewBox="0 0 20 20" fill="currentColor">
-                <path fillRule="evenodd" d="M3 10a.75.75 0 0 1 .75-.75h10.638L10.23 5.29a.75.75 0 1 1 1.04-1.08l5.5 5.25a.75.75 0 0 1 0 1.08l-5.5 5.25a.75.75 0 1 1-1.04-1.08l4.158-3.96H3.75A.75.75 0 0 1 3 10Z" clipRule="evenodd" />
-              </svg>
+            <h1 className="welcome-headline">Hello, welcome<br />to the hospital.</h1>
+            <p className="welcome-sub">Touch the button below to begin your check-in.</p>
+            <button className="kiosk-begin-btn" onClick={startFlow} aria-label="Start check-in">
+              <TouchIcon />
             </button>
           </div>
         </div>
@@ -475,58 +525,21 @@ useEffect(() => {
 
       {screen === 'flow' && (
         <div className="kiosk-flow">
-          {/* history */}
-          {history.length > 0 && (
-            <div className="kiosk-history">
-              {history.map((item, i) => (
-                <div key={i} className={`h-item h-${item.role}${item.imageUrl ? ' h-has-photo' : ''}`}>
-                  {item.imageUrl && item.fileMime?.startsWith('image/')
-                    ? <div className="h-photo-wrap">
-                        <img
-                          className="h-photo"
-                          src={item.imageUrl}
-                          alt=""
-                          loading="eager"
-                          onLoad={() => historyEndRef.current?.scrollIntoView({ behavior: 'instant' })}
-                        />
-                        <a
-                          className="h-photo-download"
-                          href={item.imageUrl}
-                          download={item.fileName ?? 'capture.jpg'}
-                          aria-label="Download photo"
-                        >
-                          <svg viewBox="0 0 20 20" fill="currentColor" width="14" height="14">
-                            <path d="M10 3a.75.75 0 0 1 .75.75v7.19l2.47-2.47a.75.75 0 1 1 1.06 1.06l-3.75 3.75a.75.75 0 0 1-1.06 0L5.72 9.53a.75.75 0 0 1 1.06-1.06l2.47 2.47V3.75A.75.75 0 0 1 10 3ZM3.75 15a.75.75 0 0 0 0 1.5h12.5a.75.75 0 0 0 0-1.5H3.75Z"/>
-                          </svg>
-                        </a>
-                      </div>
-                    : item.imageUrl && item.fileMime?.startsWith('video/')
-                      ? <video className="h-video" src={item.imageUrl} controls playsInline />
-                      : item.imageUrl && item.fileMime?.startsWith('audio/')
-                        ? <audio className="h-audio" src={item.imageUrl} controls />
-                        : item.imageUrl && item.fileMime === 'application/pdf'
-                          ? <iframe className="h-pdf" src={item.imageUrl} title="PDF preview" />
-                          : item.fileMime
-                            ? <span className="h-file-badge">📎 {item.fileName || item.text}</span>
-                            : item.text
-                  }
-                </div>
-              ))}
-              <div ref={historyEndRef} />
-            </div>
-          )}
-
           {/* typewriter stage */}
           <div className="kiosk-stage">
-            {(currentBotText || typed) && (
+            {currentBotText && (
               <div className="typewriter-wrap">
-                <p className="typewriter-text">
-                  {typed || currentBotText.slice(0, 1)}
-                  {!typewriterDone && <span className="tw-cursor" aria-hidden="true" />}
+                <p className="typewriter-text" aria-label={currentBotText}>
+                  {splitWords(currentBotText).map((w, i) => (
+                    <span key={i} aria-hidden="true">
+                      <span className={`tw-word${i < wordsShown ? ' is-in' : ''}`}>{w}</span>{' '}
+                    </span>
+                  ))}
                 </p>
               </div>
             )}
-            {submitting && !currentBotText && (
+            {!currentBotText && scanPhotoUrl && <FaceScanLoader photoUrl={scanPhotoUrl} done={scanDone} />}
+            {submitting && !currentBotText && !scanPhotoUrl && (
               <div className="kiosk-dots">
                 <span /><span /><span />
               </div>
@@ -538,6 +551,7 @@ useEffect(() => {
             <NodeRenderer
               node={activeInputNode}
               onAnswer={onAnswer}
+              onAdvance={onAdvance}
               disabled={submitting}
             />
           )}
@@ -551,7 +565,9 @@ useEffect(() => {
             <path className="end-check-path" d="M14 27 L22 35 L38 17" />
           </svg>
           <p className="end-headline">Thank you!</p>
-          <p className="end-sub">Your check-in is complete.</p>
+          {endText
+            ? <p className="end-message">{endText}</p>
+            : <p className="end-sub">Your check-in is complete.</p>}
           {countdown !== null && (
             <div className="end-arc-wrap" aria-label={`Resetting in ${countdown}s`}>
               <svg className="end-arc-svg" viewBox="0 0 56 56">
@@ -566,6 +582,9 @@ useEffect(() => {
               <span className="end-arc-num">{countdown}</span>
             </div>
           )}
+          <button type="button" className="end-session-btn" onClick={resetToWelcome}>
+            End session
+          </button>
         </div>
       )}
 
@@ -580,44 +599,59 @@ useEffect(() => {
         </div>
       )}
 
-      {/* idle banner */}
+      {/* idle overlay — full screen */}
       {isIdle && (
-        <div className="kiosk-idle-banner" role="alert">
-          Still there? Resetting in {countdown}s
-          <button className="kiosk-idle-cancel" onClick={resetIdleTimer}>
+        <div className="kiosk-idle-overlay" role="alertdialog" aria-live="assertive">
+          <p className="kiosk-idle-title">Still there?</p>
+          <p className="kiosk-idle-sub">Your session will reset in</p>
+          <div className="kiosk-idle-count">{countdown}</div>
+          <button className="kiosk-idle-btn" onClick={resetIdleTimer}>
             I'm here
           </button>
         </div>
       )}
 
-      {/* inspector drawer */}
-      {inspectorOpen && (
-        <aside className="inspector-drawer" aria-label="Request logs">
-          <h2 className="inspector-title">Request Log</h2>
-          {logs.length === 0 && <p className="inspector-empty">No requests yet.</p>}
-          {[...logs].reverse().map(log => (
-            <div key={log.id} className="log-entry">
-              <div className="log-header">
-                <span className={`log-status ${statusClass(log.status)}`}>
-                  {log.status ?? '…'}
-                </span>
-                <span className="log-method">{log.method}</span>
-                <span className="log-path" title={log.path}>{log.path}</span>
-                {log.durationMs !== null && (
-                  <span className="log-duration">{log.durationMs}ms</span>
-                )}
-              </div>
-              {log.requestBody !== undefined && (
-                <pre className="log-body">REQ: {truncate(log.requestBody) as string}</pre>
-              )}
-              {log.responseBody !== undefined && (
-                <pre className="log-body">RES: {truncate(log.responseBody) as string}</pre>
-              )}
-              {log.error && (
-                <pre className="log-body log-error-text">ERR: {log.error}</pre>
-              )}
+      {/* history drawer */}
+      {historyOpen && (
+        <aside className="history-drawer" aria-label="Conversation history">
+          <div className="history-drawer-header">
+            <button
+              className="history-drawer-close"
+              onClick={() => setHistoryOpen(false)}
+              aria-label="Close history"
+            >
+              <svg viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true">
+                <path d="M15 5l-7 7 7 7" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </button>
+            <h2 className="history-drawer-title">History</h2>
+          </div>
+          {history.length === 0 && <p className="history-drawer-empty">No messages yet.</p>}
+          {history.map((item, i) => (
+            <div key={i} className={`h-item h-${item.role}${item.imageUrl ? ' h-has-photo' : ''}`}>
+              {item.imageUrl && item.fileMime?.startsWith('image/')
+                ? <div className="h-photo-wrap">
+                    <img className="h-photo" src={item.imageUrl} alt="" />
+                    <a className="h-photo-download" href={item.imageUrl}
+                      download={item.fileName ?? 'capture.jpg'} aria-label="Download photo">
+                      <svg viewBox="0 0 20 20" fill="currentColor" width="16" height="16">
+                        <path d="M10 3a.75.75 0 0 1 .75.75v7.19l2.47-2.47a.75.75 0 1 1 1.06 1.06l-3.75 3.75a.75.75 0 0 1-1.06 0L5.72 9.53a.75.75 0 0 1 1.06-1.06l2.47 2.47V3.75A.75.75 0 0 1 10 3ZM3.75 15a.75.75 0 0 0 0 1.5h12.5a.75.75 0 0 0 0-1.5H3.75Z"/>
+                      </svg>
+                    </a>
+                  </div>
+                : item.imageUrl && item.fileMime?.startsWith('video/')
+                  ? <video className="h-video" src={item.imageUrl} controls playsInline />
+                  : item.imageUrl && item.fileMime?.startsWith('audio/')
+                    ? <audio className="h-audio" src={item.imageUrl} controls />
+                    : item.imageUrl && item.fileMime === 'application/pdf'
+                      ? <iframe className="h-pdf" src={item.imageUrl} title="PDF preview" />
+                      : item.fileMime
+                        ? <span className="h-file-badge">📎 {item.fileName || item.text}</span>
+                        : item.text
+              }
             </div>
           ))}
+          <div ref={historyEndRef} />
         </aside>
       )}
     </div>
@@ -630,4 +664,27 @@ function extractMessage(err: unknown): string {
     if (typeof e.message === 'string') return e.message
   }
   return 'An unexpected error occurred. Please try again.'
+}
+
+// ── Word-by-word helpers ─────────────────────────────────────────────────────
+function splitWords(text: string): string[] {
+  return text.trim().split(/\s+/).filter(Boolean)
+}
+
+// ~45 ms per character (close to the old typewriter pace), with a floor and a ceiling
+function wordDelay(word: string): number {
+  return Math.min(420, Math.max(170, (word.length + 1) * 45))
+}
+
+// ── Touch icon (from the Mednet kiosk designs, "Touch SVG") ──────────────────
+function TouchIcon() {
+  return (
+    <span className="touch-icon" aria-hidden="true">
+      <svg viewBox="30 30 132 158" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <path className="touch-arc touch-arc-in" fill="#7AD7F0" d="M109.399 77.0547L101.019 78.8736C99.733 72.9481 96.2924 67.7443 91.4542 64.4071C86.6161 61.0698 80.7768 59.8725 75.2209 61.0785C69.6651 62.2845 64.8477 65.7951 61.8286 70.8378C58.8095 75.8806 57.836 82.0425 59.1222 87.9681L50.7428 89.787C48.9421 81.4912 50.305 72.8645 54.5317 65.8046C58.7585 58.7448 65.5028 53.83 73.281 52.1416C81.0593 50.4532 89.2343 52.1294 96.0076 56.8016C102.781 61.4737 107.598 68.7589 109.399 77.0547Z" />
+        <path className="touch-arc touch-arc-out" fill="#ADE9FF" d="M126.601 73.3205L113.307 76.2063C111.263 66.7927 105.802 58.5247 98.1239 53.2212C90.446 47.9178 81.1805 46.0133 72.3656 47.9267C63.5508 49.8401 55.9088 55.4147 51.1206 63.4241C46.3325 71.4336 44.7906 81.2217 46.834 90.6354L33.5394 93.5212C30.6787 80.3421 32.8374 66.6386 39.5408 55.4254C46.2442 44.2122 56.943 36.4078 69.2838 33.729C81.6245 31.0502 94.5963 33.7165 105.345 41.1414C116.094 48.5662 123.74 60.1414 126.601 73.3205Z" />
+        <path className="touch-hand" fill="#014073" d="M137.246 104.067C135.081 104.545 133.089 105.626 131.471 107.2C129.924 105.526 128.015 104.284 125.922 103.588C123.828 102.892 121.618 102.766 119.497 103.22C117.332 103.699 115.34 104.779 113.722 106.353C111.638 104.115 108.923 102.673 106.018 102.263C103.114 101.852 100.192 102.496 97.7292 104.092L92.6828 80.8439C91.9077 77.2731 89.8388 74.1362 86.9313 72.1234C84.0237 70.1106 80.5157 69.3867 77.1789 70.111C73.8421 70.8353 70.9499 72.9485 69.1385 75.9856C67.3272 79.0228 66.745 82.7351 67.5201 86.3059L78.3336 136.122L67.5007 131.331C64.9859 130.087 62.1815 129.739 59.5127 130.339C57.0159 130.874 54.746 132.192 52.9916 134.124C51.2373 136.056 50.0777 138.516 49.6604 141.191C49.243 143.866 49.5868 146.635 50.6479 149.146C51.709 151.657 53.4395 153.796 55.6195 155.292L96.2814 180.772C102.019 184.29 108.718 185.464 115.089 184.067L136.058 179.515C143.844 177.825 150.593 172.895 154.819 165.808C159.046 158.721 160.404 150.059 158.595 141.727L152.75 114.8C151.975 111.229 149.906 108.092 146.999 106.079C144.091 104.066 140.583 103.342 137.246 104.067ZM150.208 143.548C151.5 149.499 150.529 155.687 147.51 160.748C144.491 165.81 139.671 169.332 134.11 170.539L113.141 175.091C108.914 176.066 104.454 175.364 100.592 173.116L60.1396 147.591C59.1834 146.923 58.5017 145.89 58.2415 144.713C58.0605 143.88 58.1001 143.016 58.3556 142.218C58.6112 141.42 59.0727 140.72 59.6884 140.196C60.3041 139.672 61.0497 139.345 61.8416 139.251C62.6336 139.158 63.4406 139.301 64.1722 139.666L90.4231 151.356L75.9077 84.4853C75.6493 83.295 75.8434 82.0575 76.4472 81.0452C77.051 80.0328 78.015 79.3284 79.1273 79.087C80.2395 78.8455 81.4089 79.0868 82.3781 79.7577C83.3473 80.4287 84.0369 81.4743 84.2953 82.6646L95.0114 132.032L103.399 130.211L100.476 116.748C100.218 115.557 100.412 114.32 101.016 113.308C101.62 112.295 102.584 111.591 103.696 111.349C104.808 111.108 105.978 111.349 106.947 112.02C107.916 112.691 108.606 113.737 108.864 114.927L111.787 128.391L120.174 126.57L118.226 117.594C117.967 116.404 118.161 115.167 118.765 114.154C119.369 113.142 120.333 112.437 121.445 112.196C122.558 111.954 123.727 112.196 124.696 112.867C125.665 113.538 126.355 114.583 126.613 115.774L128.562 124.749L136.949 122.929L135.975 118.441C135.717 117.251 135.911 116.013 136.515 115.001C137.118 113.988 138.082 113.284 139.195 113.043C140.307 112.801 141.476 113.042 142.445 113.713C143.415 114.384 144.104 115.43 144.363 116.62L150.208 143.548Z" />
+      </svg>
+    </span>
+  )
 }

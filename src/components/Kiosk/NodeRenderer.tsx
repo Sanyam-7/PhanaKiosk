@@ -1,5 +1,9 @@
-import { useState, useRef, useCallback, useEffect, useId } from 'react'
-import type { SessionNode } from '../../types'
+import { useState, useRef, useCallback, useEffect } from 'react'
+import type { SessionNode, SessionEnvelope } from '../../types'
+import * as api from '../../api'
+import { storage } from '../../storage'
+import { ENV_CONFIGS, getActiveEnv } from '../../config'
+import { QRCode, QRErrorCorrectLevel } from '../../vendor/qrcode.js'
 import { FaceDetector as MPFaceDetector, FilesetResolver } from '@mediapipe/tasks-vision'
 import type { Detection } from '@mediapipe/tasks-vision'
 
@@ -148,10 +152,10 @@ const ID_REGION_SCALE = 1.5     // analyze a 1.5× region around the guide frame
 const ID_W = 240                // analysis canvas width
 const ID_EDGE_MIN = 10          // minimum edge gradient strength for a card edge
 const ID_PEAK_RATIO = 1.5       // edge peak / window average
-const ID_SCALE_MIN = 0.88
-const ID_SCALE_MAX = 1.12
-const ID_CENTER_TOL = 0.07
-const ID_ASPECT_TOL = 0.15      // width/height scale mismatch = tilt
+const ID_SCALE_MIN = 0.7       // card may fill 70–115% of the frame (was 88–112%, too strict to hit by hand)
+const ID_SCALE_MAX = 1.15
+const ID_CENTER_TOL = 0.14      // was 0.07
+const ID_ASPECT_TOL = 0.18      // width/height scale mismatch = tilt (was 0.15)
 const ID_MOVE_TOL = 0.03
 const ID_STABLE_FRAMES = 6
 const ID_BLUR_MIN = 20
@@ -237,9 +241,10 @@ function analyzeId(video: HTMLVideoElement, g: Box): IdAssessment {
   if (brightness > ID_BRIGHT_MAX) return { ok: false, message: 'Too bright, avoid direct light' }
   if (glare / n > ID_GLARE_MAX) return { ok: false, message: 'Reduce glare, tilt the card slightly' }
 
-  // 2. Find all 4 card edges: strongest edge line within a ±20% search window on each side
-  const winY = Math.max(3, Math.round(gh * 0.2))
-  const winX = Math.max(3, Math.round(gw * 0.2))
+  // 2. Find all 4 card edges: strongest edge line within a ±22% search window on each side
+  //    (wide enough for a card filling only 70% of the frame)
+  const winY = Math.max(3, Math.round(gh * 0.22))
+  const winX = Math.max(3, Math.round(gw * 0.22))
   const xa = gx0 + Math.round(gw * 0.2), xb = gx1 - Math.round(gw * 0.2)
   const ya = gy0 + Math.round(gh * 0.2), yb = gy1 - Math.round(gh * 0.2)
 
@@ -332,6 +337,117 @@ interface Props {
   node: SessionNode
   onAnswer: (answer: AnswerPayload) => void
   disabled: boolean
+  /** The session moved on without an answer from this screen (e.g. a file uploaded from the phone) */
+  onAdvance?: (envelope: SessionEnvelope) => void
+}
+
+// ── On-screen keyboards (touch kiosk: there is no physical keyboard) ─────────
+// Layouts follow the Mednet kiosk designs (V8): a full letter keyboard and a round-key number pad.
+const KB_ROWS: string[][] = [
+  ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'],
+  ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p'],
+  ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', "'"],
+  ['shift', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', 'back'],
+  ['@', '-', 'space', '?', 'done'],
+]
+const KEY_LABEL: Record<string, string> = { back: 'Delete', shift: 'Capital letter', space: 'Space', done: 'Done' }
+
+function BackIcon() {
+  return (
+    <svg viewBox="0 0 40 30" width="34" height="26" fill="none" aria-hidden="true">
+      <path d="M13 3h22a2 2 0 0 1 2 2v20a2 2 0 0 1-2 2H13L3 15z" stroke="currentColor" strokeWidth="2.6" strokeLinejoin="round" />
+      <path d="M19 10l10 10M29 10L19 20" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" />
+    </svg>
+  )
+}
+function ShiftIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="26" height="26" fill="none" aria-hidden="true">
+      <path d="M12 3l9 9h-5v8H8v-8H3z" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" />
+    </svg>
+  )
+}
+
+// Keeps the text box focused when a key is tapped
+const keepFocus = (e: React.PointerEvent) => e.preventDefault()
+
+function OnScreenKeyboard({ value, onChange, onDone, doneDisabled, disabled, autoCapital = true }: {
+  value: string
+  onChange: (v: string) => void
+  onDone: () => void
+  doneDisabled?: boolean
+  disabled?: boolean
+  autoCapital?: boolean
+}) {
+  const [shift, setShift] = useState(false)
+  // capital at the start, and after a full stop
+  const cap = shift || (autoCapital && (!value.trim() || /[.?!]\s$/.test(value)))
+
+  const press = (k: string) => {
+    if (disabled) return
+    if (k === 'shift') { setShift(s => !s); return }
+    if (k === 'done') { if (!doneDisabled) onDone(); return }
+    if (k === 'back') { onChange(value.slice(0, -1)); return }
+    let ch = k === 'space' ? ' ' : k
+    if (/^[a-z]$/.test(ch) && cap) ch = ch.toUpperCase()
+    onChange(value + ch)
+    setShift(false)
+  }
+
+  return (
+    <div className="osk" role="group" aria-label="Keyboard">
+      {KB_ROWS.map((row, r) => (
+        <div className="osk-row" key={r}>
+          {row.map(k => (
+            <button
+              key={k}
+              type="button"
+              className={`osk-key osk-${k === "'" ? 'apos' : k}${['shift', 'back', 'space'].includes(k) ? ' fn' : ''}${k === 'shift' && cap ? ' on' : ''}`}
+              onPointerDown={keepFocus}
+              onClick={() => press(k)}
+              disabled={disabled || (k === 'done' && doneDisabled)}
+              aria-label={KEY_LABEL[k]}
+            >
+              {k === 'back' ? <BackIcon />
+                : k === 'shift' ? <ShiftIcon />
+                : k === 'space' ? 'space'
+                : k === 'done' ? 'Done'
+                : /^[a-z]$/.test(k) && cap ? k.toUpperCase() : k}
+            </button>
+          ))}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+// Number pad: 1–9, then Delete · 0 · Enter (or blank · 0 · Delete when there is no Enter)
+function NumberPad({ onKey, withDone, doneDisabled, disabled }: {
+  onKey: (k: string) => void
+  withDone?: boolean
+  doneDisabled?: boolean
+  disabled?: boolean
+}) {
+  const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', withDone ? 'back' : '', '0', withDone ? 'done' : 'back']
+  return (
+    <div className="numpad" role="group" aria-label="Number keypad">
+      {keys.map((k, i) => k === ''
+        ? <span key={i} />
+        : (
+          <button
+            key={i}
+            type="button"
+            className={`numpad-key${k === 'back' ? ' fn' : ''}${k === 'done' ? ' done' : ''}`}
+            onPointerDown={keepFocus}
+            onClick={() => !disabled && onKey(k)}
+            disabled={disabled || (k === 'done' && doneDisabled)}
+            aria-label={k === 'done' ? 'Enter' : KEY_LABEL[k]}
+          >
+            {k === 'back' ? <BackIcon /> : k === 'done' ? 'Enter' : k}
+          </button>
+        ))}
+    </div>
+  )
 }
 
 // ── question_text ────────────────────────────────────────────────────────────
@@ -358,6 +474,12 @@ function TextInput({ node, onAnswer, disabled }: Props) {
   const submit = () => {
     if (value.trim()) onAnswer({ type: 'text', value: value.trim() })
   }
+  const numeric = inputType === 'number'
+  const onPadKey = (k: string) => {
+    if (k === 'done') submit()
+    else if (k === 'back') setValue(v => v.slice(0, -1))
+    else setValue(v => v + k)
+  }
 
   return (
     <div className="kiosk-input-bar">
@@ -372,6 +494,7 @@ function TextInput({ node, onAnswer, disabled }: Props) {
           disabled={disabled}
           placeholder="Type your answer…"
           aria-label="Answer"
+          inputMode="none"
           autoFocus
         />
         <button
@@ -386,6 +509,16 @@ function TextInput({ node, onAnswer, disabled }: Props) {
         </button>
       </div>
       {hint && <p className="k-hint">{hint}</p>}
+      {numeric
+        ? <NumberPad onKey={onPadKey} withDone doneDisabled={!value.trim()} disabled={disabled} />
+        : <OnScreenKeyboard
+            value={value}
+            onChange={setValue}
+            onDone={submit}
+            doneDisabled={!value.trim()}
+            disabled={disabled}
+            autoCapital={node.input?.inbound_type !== 'email'}
+          />}
     </div>
   )
 }
@@ -393,31 +526,53 @@ function TextInput({ node, onAnswer, disabled }: Props) {
 // ── question_options ─────────────────────────────────────────────────────────
 function OptionsInput({ node, onAnswer, disabled }: Props) {
   const options = node.input?.options ?? []
-  const [hovered, setHovered] = useState<string | null>(null)
+  // All options on one screen, no pages: two columns, three when there are more than 12.
+  // With more than 5 options the cards get slightly shorter.
+  const pageOpts = options
+  const manyOpts = options.length > 5
+  const threeCol = options.length > 12
+  const isLastOdd = !threeCol && pageOpts.length % 2 === 1
+  // Show the chosen option pressed for a moment before moving on
+  const [pressedId, setPressedId] = useState<string | null>(null)
+  const choose = (opt: { id: string; label: string }) => {
+    if (pressedId) return
+    setPressedId(opt.id)
+    setTimeout(() => onAnswer({ type: 'option', option_id: opt.id, label: opt.label }), 220)
+  }
+
+  if (options.length === 1) {
+    const opt = options[0]
+    return (
+      <div className="kiosk-options-wrap">
+        {node.error && <p className="k-node-error">{node.error.message}</p>}
+        <button
+          className="k-single-opt"
+          onClick={() => onAnswer({ type: 'option', option_id: opt.id, label: opt.label })}
+          disabled={disabled}
+        >
+          {opt.label}
+        </button>
+      </div>
+    )
+  }
 
   return (
     <div className="kiosk-options-wrap">
       {node.error && <p className="k-node-error">{node.error.message}</p>}
-      <div className="k-options-list">
-        {options.map((opt, i) => (
+      <div className={`k-options-grid${manyOpts ? '' : ' k-options-list'}${threeCol ? ' k-options-3col' : ''}`}>
+        {pageOpts.map((opt, i) => (
           <button
             key={opt.id}
-            className={`k-opt-item${hovered === opt.id ? ' hovered' : ''}`}
-            onClick={() => onAnswer({ type: 'option', option_id: opt.id, label: opt.label })}
-            onMouseEnter={() => setHovered(opt.id)}
-            onMouseLeave={() => setHovered(null)}
+            className={`k-opt-card${isLastOdd && i === pageOpts.length - 1 ? ' k-opt-full' : ''}${pressedId === opt.id ? ' is-pressed' : ''}`}
+            onClick={() => choose(opt)}
             disabled={disabled}
-            style={{ '--delay': `${i * 55}ms` } as React.CSSProperties}
+            style={{ '--delay': `${120 + Math.min(i, 8) * (manyOpts ? 60 : 110)}ms` } as React.CSSProperties}
           >
-            <span className="k-opt-index">{i + 1}</span>
-            <span className="k-opt-body">
+            <span className="k-opt-num" aria-hidden="true">{i + 1}</span>
+            <span className="k-opt-text">
               <span className="k-opt-label">{opt.label}</span>
               {opt.description && <span className="k-opt-desc">{opt.description}</span>}
             </span>
-            <svg className="k-opt-arrow" viewBox="0 0 16 16" fill="none">
-              <path d="M3 8h10M9 4l4 4-4 4" stroke="currentColor" strokeWidth="1.6"
-                strokeLinecap="round" strokeLinejoin="round"/>
-            </svg>
           </button>
         ))}
       </div>
@@ -426,139 +581,137 @@ function OptionsInput({ node, onAnswer, disabled }: Props) {
 }
 
 // ── question_capture / file upload ───────────────────────────────────────────
-const FILE_MAX_RETRIES = 3
+// ── question_capture (file): upload from the person's phone ─────────────────
+// A kiosk has no files on it, so the person scans a QR code and uploads from their phone.
+//
+// NEEDS CONVERSIVE: a mobile page at this address that lets the person pick a photo/file
+// and sends it to this session (the same upload the kiosk used to do). Change the
+// address here once their page exists. The kiosk notices the upload by checking the
+// session every few seconds, and then moves on by itself.
+export const phoneUploadUrl = (sessionId: string) =>
+  `${ENV_CONFIGS[getActiveEnv()].appBase}/kiosk-upload/${encodeURIComponent(sessionId)}`
 
-function FileInput({ node, onAnswer, disabled }: Props) {
-  const [file, setFile] = useState<File | null>(null)
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null)
-  const [sizeError, setSizeError] = useState('')
-  const [failCount, setFailCount] = useState(0)
-  const inputRef = useRef<HTMLInputElement>(null)
-  const bypassRef = useRef<HTMLInputElement>(null)
-  const uid = useId()
-  const bypassUid = useId()
-  const accept = node.input?.accepted_types?.join(',') ?? '*/*'
-  const maxMb = node.input?.max_file_size_mb ?? 10
+// What is sent when the person taps "I don't have it".
+// NEEDS CONVERSIVE: the file step must accept this text as a "skip".
+export const SKIP_FILE_TEXT = "I don't have it"
 
-  const onFileChange = (e: React.ChangeEvent<HTMLInputElement>, bypassSizeCheck = false) => {
-    const f = e.target.files?.[0]
-    if (!f) return
-    if (inputRef.current) inputRef.current.value = ''
-    if (!bypassSizeCheck && f.size > maxMb * 1024 * 1024) {
-      const remaining = FILE_MAX_RETRIES - failCount - 1
-      setFailCount(c => c + 1)
-      setSizeError(
-        remaining > 0
-          ? `File too large (${(f.size / (1024 * 1024)).toFixed(1)} MB). Max allowed: ${maxMb} MB. ${remaining} attempt${remaining === 1 ? '' : 's'} left.`
-          : `File too large (${(f.size / (1024 * 1024)).toFixed(1)} MB). Try a smaller file or upload anyway.`
-      )
-      return
-    }
-    setSizeError('')
-    if (previewUrl) URL.revokeObjectURL(previewUrl)
-    setFile(f)
-    setPreviewUrl(URL.createObjectURL(f))
-  }
+const UPLOAD_POLL_MS = 3000
 
-  const clear = () => {
-    if (previewUrl) URL.revokeObjectURL(previewUrl)
-    setFile(null)
-    setPreviewUrl(null)
-    setSizeError('')
-    if (inputRef.current) inputRef.current.value = ''
-  }
+function QrCode({ text, size = 220 }: { text: string; size?: number }) {
+  const q = new QRCode(-1, QRErrorCorrectLevel.M)
+  q.addData(text)
+  q.make()
+  const n = q.getModuleCount()
+  const quiet = 3
+  let d = ''
+  for (let r = 0; r < n; r++)
+    for (let c = 0; c < n; c++)
+      if (q.isDark(r, c)) d += `M${c + quiet} ${r + quiet}h1v1h-1z`
+  return (
+    <svg className="qr-svg" width={size} height={size} viewBox={`0 0 ${n + quiet * 2} ${n + quiet * 2}`}
+      shapeRendering="crispEdges" role="img" aria-label="QR code to upload from your phone">
+      <rect width="100%" height="100%" fill="#FFFFFF" />
+      <path d={d} fill="#0D1D3A" />
+    </svg>
+  )
+}
 
-  const submit = () => {
-    if (!file || !previewUrl) return
-    onAnswer({ type: 'file', file, previewUrl })
-  }
+function FileInput({ node, onAnswer, disabled, onAdvance }: Props) {
+  const sess = storage.getSession()
+  const url = sess ? phoneUploadUrl(sess.session_id) : ''
 
-  const isImage = file?.type.startsWith('image/')
-  const isPdf = file?.type === 'application/pdf'
-  const exhausted = failCount >= FILE_MAX_RETRIES
+  // Check the session every few seconds; when it has moved past this step, the phone upload is done
+  useEffect(() => {
+    if (!sess || !onAdvance) return
+    let stopped = false
+    const t = setInterval(async () => {
+      try {
+        const env = await api.getSession(sess.session_id, sess.api_key)
+        if (stopped) return
+        const nextInput = env.nodes.slice().reverse()
+          .find(n => ['question_text', 'question_options', 'question_capture'].includes(n.type))
+        if (env.is_final || env.session_status === 'ended' || (nextInput && nextInput.node_id !== node.node_id)) {
+          stopped = true
+          clearInterval(t)
+          onAdvance(env)
+        }
+      } catch { /* keep waiting; a failed check is retried next time */ }
+    }, UPLOAD_POLL_MS)
+    return () => { stopped = true; clearInterval(t) }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [node.node_id])
 
   return (
     <div className="kiosk-input-bar">
       {node.error && <p className="k-node-error">{node.error.message}</p>}
-      {sizeError && <p className="k-node-error">{sizeError}</p>}
-      {/* Hidden input — label triggers it directly, preserving the user-gesture chain
-          so the file picker opens immediately (no delay from programmatic .click()). */}
-      <input
-        id={uid}
-        ref={inputRef}
-        type="file"
-        accept={accept}
-        onChange={e => onFileChange(e, false)}
-        style={{ display: 'none' }}
-      />
-      {/* Bypass input — skips size check, used after retries are exhausted */}
-      <input
-        id={bypassUid}
-        ref={bypassRef}
-        type="file"
-        accept={accept}
-        onChange={e => onFileChange(e, true)}
-        style={{ display: 'none' }}
-      />
-      {!file ? (
-        <div className="k-consent" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px' }}>
-          {!exhausted ? (
-            <label
-              htmlFor={uid}
-              className="k-primary-btn"
-              style={disabled ? { opacity: 0.5, cursor: 'not-allowed', pointerEvents: 'none' } : undefined}
-            >
-              Upload File
-            </label>
-          ) : (
-            <label
-              htmlFor={bypassUid}
-              className="k-primary-btn"
-              style={disabled ? { opacity: 0.5, cursor: 'not-allowed', pointerEvents: 'none' } : undefined}
-            >
-              Upload Anyway
-            </label>
-          )}
+      <div className="phone-upload">
+        <div className="phone-upload-qr">{url && <QrCode text={url} />}</div>
+        <div className="phone-upload-text">
+          <p className="phone-upload-title">Upload it from your phone</p>
+          <ol className="phone-upload-steps">
+            <li>Open the camera on your phone</li>
+            <li>Point it at this code and tap the link</li>
+            <li>Choose the photo or file</li>
+          </ol>
+          <p className="phone-upload-status" role="status" aria-live="polite">
+            <span className="phone-upload-spin" aria-hidden="true" />
+            Waiting for your file
+          </p>
         </div>
-      ) : (
-        <div className="k-consent">
-          {isImage && previewUrl ? (
-            <img src={previewUrl} alt="preview"
-              style={{ maxHeight: '160px', maxWidth: '100%', borderRadius: '8px', marginBottom: '12px' }} />
-          ) : isPdf && previewUrl ? (
-            <iframe src={previewUrl} title="PDF preview"
-              style={{ width: '100%', height: '160px', border: 'none', borderRadius: '8px', marginBottom: '12px' }} />
-          ) : (
-            <p style={{ margin: '0 0 12px', fontSize: '0.9rem' }}>
-              {file.name} ({(file.size / 1024).toFixed(1)} KB)
-            </p>
-          )}
-          <div style={{ display: 'flex', gap: '12px', justifyContent: 'center' }}>
-            <button className="camera-confirm-retake" onClick={clear} disabled={disabled}>Cancel</button>
-            <button className="camera-confirm-use" onClick={submit} disabled={disabled}>Use This</button>
-          </div>
-        </div>
-      )}
+      </div>
+      <div className="phone-upload-actions">
+        <button
+          type="button"
+          className="k-skip-btn"
+          onClick={() => onAnswer({ type: 'text', value: SKIP_FILE_TEXT })}
+          disabled={disabled}
+        >
+          I don't have it
+        </button>
+      </div>
     </div>
   )
 }
 
-// ── Face dot positions (in 100×133 SVG viewBox) ──────────────────────────────
-const FACE_DOTS: [number, number][] = [
-  [50,10],[37,14],[63,14],[26,21],[74,21],
-  [24,26],[30,23],[38,24],[62,24],[70,23],[76,26],
-  [23,33],[29,29],[37,29],[43,33],[37,37],[29,37],
-  [57,33],[63,29],[71,29],[77,33],[71,37],[63,37],
-  [50,36],[50,44],[50,52],
-  [42,55],[50,57],[58,55],
-  [17,50],[83,50],[15,60],[85,60],
-  [36,64],[43,61],[50,62],[57,61],[64,64],
-  [36,72],[43,75],[50,76],[57,75],[64,72],
-  [22,72],[78,72],[23,81],[77,81],[34,90],[66,90],[50,95],
-]
+
+// ── Face scan loader (S2): a ring fills around the photo while three steps tick off.
+// Plays once and holds on the last step if the server takes longer; no looping back to zero.
+const SCAN_STEPS = ['Looking at your photo', 'Finding your record', 'Getting your details']
+
+export function FaceScanLoader({ photoUrl, done = false }: { photoUrl: string; done?: boolean }) {
+  const progRef = useRef<SVGCircleElement>(null)
+
+  // When the answer arrives, carry the ring on from wherever it is to full
+  useEffect(() => {
+    const el = progRef.current
+    if (!done || !el) return
+    const from = getComputedStyle(el).strokeDashoffset
+    el.style.animation = 'none'
+    el.animate([{ strokeDashoffset: from }, { strokeDashoffset: '0' }], { duration: 380, easing: 'ease-out', fill: 'forwards' })
+  }, [done])
+
+  return (
+    <div className={`face-scan${done ? ' is-done' : ''}`} role="status" aria-live="polite" aria-label={done ? 'Photo checked' : 'Checking your photo'}>
+      <div className="face-scan-frame">
+        <img className="face-scan-photo" src={photoUrl} alt="" />
+        <svg className="face-scan-ring" viewBox="0 0 170 170" aria-hidden="true">
+          <circle className="face-scan-track" cx="85" cy="85" r="80" />
+          <circle ref={progRef} className="face-scan-prog" cx="85" cy="85" r="80" />
+        </svg>
+      </div>
+      <ol className="face-scan-steps">
+        {SCAN_STEPS.map((t, i) => (
+          <li key={t} className={`face-scan-step fs-s${i + 1}`}><i aria-hidden="true" />{t}</li>
+        ))}
+      </ol>
+    </div>
+  )
+}
 
 // ── question_capture ─────────────────────────────────────────────────────────
-type CapturePhase = 'consent' | 'scanning' | 'analyzing' | 'captured' | 'fallback' | 'submitted'
+type CapturePhase = 'consent' | 'scanning' | 'countdown' | 'analyzing' | 'captured' | 'fallback' | 'submitted'
+
+const FACE_COUNTDOWN_FROM = 3   // seconds counted down on screen before the face photo is taken
 
 const MAX_RETAKES = 3
 
@@ -571,6 +724,11 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
   const [capturedUrl, setCapturedUrl] = useState<string | null>(null)
   const [capturedFile, setCapturedFile] = useState<File | null>(null)
   const [retakeCount, setRetakeCount] = useState(0)
+  const [count, setCount] = useState(FACE_COUNTDOWN_FROM)
+  // Face points found by the camera (eyes, nose, mouth, ears), 0–1 of the video size
+  const [facePts, setFacePts] = useState<{ x: number; y: number }[] | null>(null)
+  const [vidSize, setVidSize] = useState<{ w: number; h: number } | null>(null)
+  const manualAfterCountdown = useRef(false)
 
   const videoRef = useRef<HTMLVideoElement>(null)
   const guideRef = useRef<HTMLDivElement>(null)
@@ -670,19 +828,21 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
     else { capturedRef.current = false; setPhase('fallback') }
   }, [isIdCapture, stopStream, showCaptured])
 
-  const usePhoto = useCallback(() => {
-    if (!capturedFile) return
-    setPhase('submitted')
-    onAnswer({ type: 'file', file: capturedFile, previewUrl: capturedUrl ?? undefined })
-  }, [capturedFile, capturedUrl, onAnswer])
-
   const goAnalyze = useCallback(() => {
     if (analyzeRef.current) return
     analyzeRef.current = true
     setPhase('analyzing')
   }, [])
 
+  // Face only: a short on-screen 3-2-1 before the photo, so the person knows when it is taken
+  const startCountdown = useCallback((manual: boolean) => {
+    manualAfterCountdown.current = manual
+    setCount(FACE_COUNTDOWN_FROM)
+    setPhase('countdown')
+  }, [])
+
   const startCamera = useCallback(async () => {
+    setFacePts(null)
     capturedRef.current = false
     analyzeRef.current = false
     setReady(false)
@@ -717,7 +877,8 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
 
   // ── Live detection: FACE ──
   useEffect(() => {
-    if (phase !== 'scanning' || isIdCapture) return
+    if ((phase !== 'scanning' && phase !== 'countdown') || isIdCapture) return
+    const counting = phase === 'countdown'   // keep the points moving, but don't re-check or restart
     let cancelled = false
     let timer: ReturnType<typeof setTimeout> | undefined
     let stable = 0
@@ -732,6 +893,10 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
           if (!detector) detector = await getMPDetector()
           if (cancelled) return
           const dets = detector.detectForVideo(video, performance.now()).detections
+          const kp = dets.length === 1 ? dets[0].keypoints : undefined
+          setFacePts(kp && kp.length ? kp.map(k => ({ x: k.x, y: k.y })) : null)
+          setVidSize(v => (v && v.w === video.videoWidth && v.h === video.videoHeight) ? v : { w: video.videoWidth, h: video.videoHeight })
+          if (counting) { timer = setTimeout(loop, FRAME_INTERVAL_MS); return }
           const a = assessFrame(video, dets)
 
           let ok = a.ok
@@ -751,7 +916,7 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
 
           if (ok) {
             stable++
-            if (stable >= STABLE_FRAMES) { goAnalyze(); return }
+            if (stable >= STABLE_FRAMES) { startCountdown(false); return }
           } else {
             stable = 0
           }
@@ -763,9 +928,9 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
       timer = setTimeout(loop, FRAME_INTERVAL_MS)
     }
 
-    timer = setTimeout(loop, 800)
+    timer = setTimeout(loop, counting ? 0 : 800)
     return () => { cancelled = true; clearTimeout(timer) }
-  }, [phase, isIdCapture, goAnalyze])
+  }, [phase, isIdCapture, startCountdown])
 
   // ── Live detection: ID CARD ──
   useEffect(() => {
@@ -809,9 +974,22 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
     }
 
     timer = setTimeout(loop, 800)
-    const assist = setTimeout(() => setIdAssist(true), 10000)
+    // Capture button only as a last resort: the photo is taken automatically once the card is readable
+    const assist = setTimeout(() => setIdAssist(true), 20000)
     return () => { cancelled = true; clearTimeout(timer); clearTimeout(assist) }
   }, [phase, isIdCapture, goAnalyze])
+
+  // Countdown ticks once a second, then takes the photo (fresh face check happens in capturePhoto)
+  useEffect(() => {
+    if (phase !== 'countdown') return
+    if (count <= 0) {
+      if (manualAfterCountdown.current) manualCapture()
+      else goAnalyze()
+      return
+    }
+    const t = setTimeout(() => setCount(c => c - 1), 1000)
+    return () => clearTimeout(t)
+  }, [phase, count, goAnalyze, manualCapture])
 
   // Brief pause in the analyzing phase, then run a fresh check and crop
   useEffect(() => {
@@ -844,23 +1022,21 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
   if (phase === 'submitted') return null
 
   if (phase === 'consent') {
-    const instructions = node.input?.instructions
-    const consentText = node.input?.consent_text
     return (
-      <div className="kiosk-input-bar">
+      <div className="kiosk-capture-consent">
         {node.error && <p className="k-node-error">{node.error.message}</p>}
-        <div className="k-consent">
-          {consentText && <p className="k-consent-text">{consentText}</p>}
-          {instructions && <p className="k-consent-instructions">{instructions}</p>}
-          <button className="k-primary-btn" onClick={startCamera} disabled={disabled}>
-            {isIdCapture ? 'Scan ID Card' : 'Open Camera'}
-          </button>
-        </div>
+        <button className="k-open-camera-btn" onClick={startCamera} disabled={disabled}>
+          <svg viewBox="0 0 24 24" fill="none" width="26" height="26">
+            <path d="M15 3H9L7 5H4a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-3l-2-2Z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round"/>
+            <circle cx="12" cy="12" r="3.5" stroke="currentColor" strokeWidth="1.8"/>
+          </svg>
+          {isIdCapture ? 'Scan ID Card' : 'Open Camera'}
+        </button>
       </div>
     )
   }
 
-  const guideColor = ready ? '#7BAE8B' : '#E0A458'
+  const guideColor = ready ? '#1A6BB0' : '#E0A458'
   const showManual = phase === 'scanning' && (isIdCapture ? idAssist : detectorFailed)
 
   return (
@@ -881,7 +1057,7 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
           />
       }
 
-      {(phase === 'scanning' || phase === 'analyzing') && (
+      {(phase === 'scanning' || phase === 'countdown' || phase === 'analyzing') && (
         <div className="camera-guide" ref={guideRef}>
           {isIdCapture ? (
             <svg className="id-frame-svg" viewBox="0 0 100 63" fill="none">
@@ -902,39 +1078,47 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
               ))}
             </svg>
           ) : (
-            <svg className="face-mesh-svg" viewBox="0 0 100 133" fill="none">
-              <ellipse
-                cx="50" cy="66.5" rx="44" ry="59.5"
-                stroke={guideColor} strokeWidth="0.8"
-                strokeDasharray={ready ? '0' : '3 2.5'}
-                opacity={phase === 'analyzing' ? 1 : 0.75}
-                style={{ transition: 'stroke 0.2s' }}
-              />
-              {FACE_DOTS.map(([x, y], i) => (
-                <circle
-                  key={i}
-                  cx={x} cy={y} r="1.3"
-                  fill={guideColor}
-                  className={`face-dot${phase === 'analyzing' ? ' analyzing' : ''}`}
-                  style={{ animationDelay: `${(i * 0.04) % 1.6}s` }}
-                />
-              ))}
-            </svg>
+            <div className={`face-halo${ready || phase !== 'scanning' ? ' ok' : ''}`} />
           )}
         </div>
       )}
 
-      {phase === 'scanning' && (
+      {!isIdCapture && (phase === 'scanning' || phase === 'countdown') && facePts && vidSize && (
+        <svg className="face-points" viewBox={`0 0 ${vidSize.w} ${vidSize.h}`} preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+          {facePts.map((pt, i) => (
+            <circle key={i} r={Math.max(4, vidSize.w / 180)}
+              style={{ transform: `translate(${pt.x * vidSize.w}px, ${pt.y * vidSize.h}px)`, transitionDelay: `${i * 30}ms` }} />
+          ))}
+        </svg>
+      )}
+
+      {/* Face: message chip at the bottom (the countdown shows in it) */}
+      {!isIdCapture && (phase === 'scanning' || phase === 'countdown' || phase === 'analyzing') && (
+        <p className={`face-chip${showManual ? ' above-btn' : ''}`} aria-live="polite">
+          <i className={`face-chip-dot${ready || phase !== 'scanning' ? ' ok' : ''}`} aria-hidden="true" />
+          {phase === 'countdown'
+            ? <>Hold still, taking your photo in <b key={count} className="face-chip-num">{Math.max(count, 1)}</b></>
+            : phase === 'analyzing'
+              ? 'Taking your photo…'
+              : detectorFailed
+                ? 'Align your face in the oval and tap Capture'
+                : !facePts ? 'Finding your face…'
+                : ready ? 'Face found, hold still' : guidance}
+        </p>
+      )}
+
+      {/* ID card: message at the top, as before */}
+      {isIdCapture && phase === 'scanning' && (
         <p className={`camera-scan-label ${ready ? 'ok' : 'warn'}`}>
           {!isIdCapture && detectorFailed
             ? 'Auto-detect unavailable. Align your face and tap Capture'
             : guidance}
         </p>
       )}
-      {phase === 'analyzing' && <p className="camera-scan-label analyzing">Capturing…</p>}
+      {isIdCapture && phase === 'analyzing' && <p className="camera-scan-label analyzing">Capturing…</p>}
 
       {showManual && (
-        <button className="id-capture-btn" onClick={manualCapture}>
+        <button className="id-capture-btn" onClick={() => (isIdCapture ? manualCapture() : startCountdown(true))}>
           <svg viewBox="0 0 24 24" fill="none" width="20" height="20">
             <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="1.8"/>
             <circle cx="12" cy="12" r="4.5" fill="currentColor"/>
@@ -949,32 +1133,31 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
         <>
           <div className="capture-tick-overlay">
             <svg className="capture-tick-svg" viewBox="0 0 60 60">
-              <circle cx="30" cy="30" r="28" stroke="#7BAE8B" strokeWidth="2.5"
-                fill="rgba(123,174,139,.18)" />
+              <circle cx="30" cy="30" r="28" stroke="#1A6BB0" strokeWidth="2.5"
+                fill="rgba(26,107,176,.18)" />
               <path d="M18 30 L27 39 L42 21"
-                stroke="#7BAE8B" strokeWidth="3" strokeLinecap="round"
+                stroke="#1A6BB0" strokeWidth="3" strokeLinecap="round"
                 strokeLinejoin="round" fill="none" />
             </svg>
           </div>
           <div className="camera-confirm-bar">
             {retakeCount < MAX_RETAKES
               ? <button className="camera-confirm-retake" onClick={retake} disabled={disabled}>
-                  Retake {MAX_RETAKES - retakeCount > 1 ? `(${MAX_RETAKES - retakeCount} left)` : '(last chance)'}
+                  Retake ({MAX_RETAKES - retakeCount} left)
                 </button>
               : <span className="camera-confirm-retake-exhausted">No more retakes</span>
             }
-            <a
-              className="camera-confirm-retake camera-download-link"
-              href={capturedUrl!}
-              download={isIdCapture ? 'id_capture.jpg' : 'capture.jpg'}
-              aria-label="Download photo"
+            <button
+              className="camera-confirm-use"
+              onClick={() => {
+                if (!capturedFile || !capturedUrl) return
+                setPhase('submitted')
+                onAnswer({ type: 'file', file: capturedFile, previewUrl: capturedUrl })
+              }}
+              disabled={disabled}
             >
-              <svg viewBox="0 0 20 20" fill="currentColor" width="16" height="16">
-                <path d="M10 3a.75.75 0 0 1 .75.75v7.19l2.47-2.47a.75.75 0 1 1 1.06 1.06l-3.75 3.75a.75.75 0 0 1-1.06 0L5.72 9.53a.75.75 0 0 1 1.06-1.06l2.47 2.47V3.75A.75.75 0 0 1 10 3ZM3.75 15a.75.75 0 0 0 0 1.5h12.5a.75.75 0 0 0 0-1.5H3.75Z"/>
-              </svg>
-              Save
-            </a>
-            <button className="camera-confirm-use" onClick={usePhoto}>Use This</button>
+              Use This
+            </button>
           </div>
         </>
       )}
@@ -1028,20 +1211,38 @@ function OtpInput({ node, onAnswer, disabled }: Props) {
     const next = [...digits]
     next[i] = d
     setDigits(next)
-    if (d && i < OTP_LEN - 1) {
-      refs[i + 1].current?.focus()
-    } else if (d && i === OTP_LEN - 1) {
-      // auto-submit when last digit filled
-      const code = [...next].join('')
-      if (code.length === OTP_LEN && !submitted.current) {
-        submitted.current = true
-        onAnswer({ type: 'text', value: code })
-      }
-    }
+    if (d && i < OTP_LEN - 1) refs[i + 1].current?.focus()
+  }
+
+  // No automatic continue: the person checks the digits and presses Enter,
+  // so a wrong last digit can still be fixed with Delete.
+  const complete = digits.every(d => d)
+  const submit = () => {
+    if (!complete || submitted.current) return
+    submitted.current = true
+    onAnswer({ type: 'text', value: digits.join('') })
   }
 
   const onKeyDown = (i: number, e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Backspace' && !digits[i] && i > 0) refs[i - 1].current?.focus()
+    if (e.key === 'Enter') submit()
+  }
+
+  // On-screen number pad: fills the next empty box, Delete clears the last filled one
+  const onPadKey = (k: string) => {
+    if (k === 'done') { submit(); return }
+    if (k === 'back') {
+      let last = -1
+      digits.forEach((d, i) => { if (d) last = i })
+      if (last < 0) return
+      const next = [...digits]
+      next[last] = ''
+      setDigits(next)
+      refs[last].current?.focus()
+      return
+    }
+    const i = digits.findIndex(d => !d)
+    if (i >= 0) update(i, k)
   }
 
   return (
@@ -1054,7 +1255,7 @@ function OtpInput({ node, onAnswer, disabled }: Props) {
             ref={refs[i]}
             className="k-text-field k-otp-digit"
             type="text"
-            inputMode="numeric"
+            inputMode="none"
             maxLength={1}
             value={d}
             onChange={e => update(i, e.target.value)}
@@ -1069,12 +1270,13 @@ function OtpInput({ node, onAnswer, disabled }: Props) {
           Verifying…
         </p>
       )}
+      <NumberPad onKey={onPadKey} withDone doneDisabled={!complete} disabled={disabled} />
     </div>
   )
 }
 
 // ── main renderer ────────────────────────────────────────────────────────────
-export default function NodeRenderer({ node, onAnswer, disabled }: Props) {
+export default function NodeRenderer({ node, onAnswer, disabled, onAdvance }: Props) {
   switch (node.type) {
     case 'question_text': {
       const { inbound_type, options } = node.input ?? {}
@@ -1093,7 +1295,7 @@ export default function NodeRenderer({ node, onAnswer, disabled }: Props) {
     case 'question_capture': {
       const ct = node.input?.capture_type
       if (!ct || ct === 'file') {
-        return <FileInput node={node} onAnswer={onAnswer} disabled={disabled} />
+        return <FileInput node={node} onAnswer={onAnswer} disabled={disabled} onAdvance={onAdvance} />
       }
       return <CaptureInput node={node} onAnswer={onAnswer} disabled={disabled} />
     }
