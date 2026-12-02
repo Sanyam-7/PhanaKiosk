@@ -189,19 +189,19 @@
   background: var(--a-accent);
   border-color: transparent;
   color: #fff;
-  box-shadow: 0 1px 4px rgba(90,140,107,.25);
+  box-shadow: 0 1px 4px rgba(26,107,176,.25);
 }
 
 .admin-panel .btn-primary:hover:not(:disabled) {
   background: var(--a-accent-dark);
   border-color: transparent;
-  box-shadow: 0 3px 10px rgba(90,140,107,.35);
+  box-shadow: 0 3px 10px rgba(26,107,176,.35);
   color: #fff;
 }
 
 .admin-panel .btn-danger {
   background: transparent;
-  border-color: rgba(200,123,116,.35);
+  border-color: rgba(192,57,43,.3);
   color: var(--a-rose);
 }
 
@@ -226,7 +226,7 @@
 
 .error-banner {
   background: var(--a-rose-bg);
-  border: 1px solid rgba(200,123,116,.3);
+  border: 1px solid rgba(192,57,43,.25);
   border-radius: 8px;
   padding: 10px 14px;
   color: var(--a-rose);
@@ -320,9 +320,9 @@
   transition: background 120ms ease;
 }
 
-.admin-panel tbody tr:hover { background: #FAF8F5; }
+.admin-panel tbody tr:hover { background: var(--a-header-bg); }
 
-/* status badges — warm palette */
+/* status badges — kiosk blue palette */
 .admin-panel .badge-active {
   display: inline-flex;
   align-items: center;
@@ -332,9 +332,9 @@
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.02em;
-  background: rgba(123,174,139,.12);
+  background: rgba(26,107,176,.10);
   color: var(--a-accent-dark);
-  border: 1px solid rgba(123,174,139,.3);
+  border: 1px solid rgba(26,107,176,.28);
 }
 
 .admin-panel .badge-active::before {
@@ -419,7 +419,7 @@
 .modal-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(28,25,23,.45);
+  background: rgba(13,29,58,.45);
   backdrop-filter: blur(6px);
   -webkit-backdrop-filter: blur(6px);
   display: flex;
@@ -436,7 +436,7 @@
 }
 
 .modal {
-  background: #FDFBF8;
+  background: var(--a-card);
   border: 1px solid var(--a-border);
   border-radius: 16px;
   padding: 28px;
