@@ -4,23 +4,8 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 type KokoroTts = { generate: (text: string, opts: { voice: string }) => Promise<{ toBlob: () => Blob }> }
 let _kokoroTts: KokoroTts | null = null
 let _kokoroPromise: Promise<KokoroTts | null> | null = null
-// ponytail: sentence-level blob cache — sentence reuse across messages, unbounded, clears on reload
+// ponytail: full-text blob cache — same message instant on replay, unbounded, clears on reload
 const _audioCache = new Map<string, Blob>()
-
-// Split into sentences so we can pipeline: generate s1 → play s1 while generating s2 → …
-function splitSentences(text: string): string[] {
-  const parts = text.match(/[^.!?\n]+[.!?\n]*/g)?.map(s => s.trim()).filter(Boolean)
-  return parts?.length ? parts : [text]
-}
-
-async function genBlob(tts: KokoroTts, text: string): Promise<Blob> {
-  const hit = _audioCache.get(text)
-  if (hit) return hit
-  const audio = await tts.generate(text, { voice: 'af_heart' })
-  const blob = audio.toBlob() as Blob
-  _audioCache.set(text, blob)
-  return blob
-}
 
 function getKokoroTts() {
   if (_kokoroTts) return Promise.resolve(_kokoroTts)
@@ -238,36 +223,19 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
       if (cancelled) return
       if (!tts) { speakWithBrowser(); return }
       try {
-        const sentences = splitSentences(currentBotText)
-
-        // helper: play one blob, update audioEl for cleanup, resolve when done
-        const playOne = (blob: Blob): Promise<void> => new Promise(resolve => {
-          if (cancelled) { resolve(); return }
-          const url = URL.createObjectURL(blob)
-          audioEl = new Audio(url)
-          audioEl.onended = () => { URL.revokeObjectURL(url); resolve() }
-          audioEl.onerror = () => { URL.revokeObjectURL(url); resolve() }
-          audioEl.play().catch(() => resolve())
-        })
-
-        // Generate first sentence — typically ~0.8s for a short sentence
-        const firstBlob = await genBlob(tts, sentences[0])
-        if (cancelled) return
-        clearTimeout(fallback)
-        startTypewriter()
-
-        // Kick off sentence[1] generation in parallel with playing sentence[0]
-        let nextGen: Promise<Blob> | null =
-          sentences.length > 1 ? genBlob(tts, sentences[1]) : null
-
-        await playOne(firstBlob)
-
-        for (let i = 1; i < sentences.length && !cancelled; i++) {
-          const blob = await (nextGen ?? genBlob(tts, sentences[i]))
-          if (cancelled) break
-          nextGen = i + 1 < sentences.length ? genBlob(tts, sentences[i + 1]) : null
-          await playOne(blob)
+        let blob = _audioCache.get(currentBotText)
+        if (!blob) {
+          const audio = await tts.generate(currentBotText, { voice: 'af_heart' })
+          blob = audio.toBlob() as Blob
+          _audioCache.set(currentBotText, blob)
         }
+        if (cancelled) return
+        const url = URL.createObjectURL(blob)
+        audioEl = new Audio(url)
+        clearTimeout(fallback)
+        audioEl.play().catch(() => {})
+        audioEl.onended = () => URL.revokeObjectURL(url)
+        startTypewriter()
       } catch { speakWithBrowser() }
     })
 
@@ -276,6 +244,7 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
       clearTimeout(fallback)
       if (twTimer) clearTimeout(twTimer)
       audioEl?.pause()
+      audioEl = null
       window.speechSynthesis?.cancel()
     }
   }, [currentBotText])
