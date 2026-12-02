@@ -1,8 +1,9 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 
 // ── Kokoro TTS singleton (browser-local, no API calls) ───────────────────────
-let _kokoroTts: { generate: (text: string, opts: { voice: string }) => Promise<{ toBlob: () => Blob }> } | null = null
-let _kokoroPromise: Promise<typeof _kokoroTts> | null = null
+type KokoroTts = { generate: (text: string, opts: { voice: string }) => Promise<{ toBlob: () => Blob }> }
+let _kokoroTts: KokoroTts | null = null
+let _kokoroPromise: Promise<KokoroTts | null> | null = null
 // ponytail: simple blob cache, unbounded — clear on page reload, fine for kiosk use
 const _audioCache = new Map<string, Blob>()
 
@@ -226,7 +227,7 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
         let blob = _audioCache.get(currentBotText)
         if (!blob) {
           const audio = await tts.generate(currentBotText, { voice: 'af_heart' })
-          blob = audio.toBlob()
+          blob = audio.toBlob() as Blob
           _audioCache.set(currentBotText, blob)
         }
         if (cancelled) return
