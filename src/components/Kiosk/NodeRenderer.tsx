@@ -150,15 +150,15 @@ function cropFaceSquare(video: HTMLVideoElement, box: Box): Promise<Blob | null>
 // ── ID card detection (edge-based, no ML) ────────────────────────────────────
 const ID_REGION_SCALE = 1.5     // analyze a 1.5× region around the guide frame
 const ID_W = 240                // analysis canvas width
-const ID_EDGE_MIN = 10          // minimum edge gradient strength for a card edge
-const ID_PEAK_RATIO = 1.5       // edge peak / window average
-const ID_SCALE_MIN = 0.7       // card may fill 70–115% of the frame (was 88–112%, too strict to hit by hand)
-const ID_SCALE_MAX = 1.15
-const ID_CENTER_TOL = 0.14      // was 0.07
-const ID_ASPECT_TOL = 0.18      // width/height scale mismatch = tilt (was 0.15)
-const ID_MOVE_TOL = 0.06
-const ID_STABLE_FRAMES = 4
-const ID_BLUR_MIN = 20
+const ID_EDGE_MIN = 7           // minimum edge gradient strength for a card edge
+const ID_PEAK_RATIO = 1.3       // edge peak / window average
+const ID_SCALE_MIN = 0.6        // card may fill 60–120% of the frame
+const ID_SCALE_MAX = 1.20
+const ID_CENTER_TOL = 0.18
+const ID_ASPECT_TOL = 0.22
+const ID_MOVE_TOL = 0.08
+const ID_STABLE_FRAMES = 3
+const ID_BLUR_MIN = 12
 const ID_BRIGHT_MIN = 60
 const ID_BRIGHT_MAX = 220
 const ID_GLARE_MAX = 0.08       // max fraction of pixels inside the guide with brightness >250
@@ -971,7 +971,7 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
 
     timer = setTimeout(loop, 800)
     // Capture button only as a last resort: the photo is taken automatically once the card is readable
-    const assist = setTimeout(() => setIdAssist(true), 20000)
+    const assist = setTimeout(() => setIdAssist(true), 10000)
     return () => { cancelled = true; clearTimeout(timer); clearTimeout(assist) }
   }, [phase, isIdCapture, goAnalyze])
 

@@ -160,9 +160,11 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
       a.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA'
       a.play().catch(() => {})
       if (window.speechSynthesis) {
-        const u = new SpeechSynthesisUtterance('')
+        // Trigger voice list load and prime the engine — do NOT cancel, let it complete
+        window.speechSynthesis.getVoices()
+        const u = new SpeechSynthesisUtterance(' ')
+        u.volume = 0
         window.speechSynthesis.speak(u)
-        window.speechSynthesis.cancel()
       }
     }
     window.addEventListener('touchstart', unlock, { once: true, passive: true })
@@ -229,18 +231,16 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
     const speakWithBrowser = () => {
       if (cancelled) return
       if (!window.speechSynthesis) { startTypewriter(); return }
+      window.speechSynthesis.resume()
       window.speechSynthesis.cancel()
-      const speak = () => {
-        if (cancelled) return
-        const utt = new SpeechSynthesisUtterance(currentBotText)
-        utt.rate = 0.95
-        window.speechSynthesis.speak(utt)
-      }
-      if (window.speechSynthesis.getVoices().length) {
-        speak()
-      } else {
-        window.speechSynthesis.onvoiceschanged = () => { speak(); window.speechSynthesis.onvoiceschanged = null }
-      }
+      const utt = new SpeechSynthesisUtterance(currentBotText)
+      utt.rate = 0.95
+      // Pick the best available natural English voice (Samantha/Karen on iOS, Alex on macOS)
+      const voices = window.speechSynthesis.getVoices()
+      const best = voices.find(v => v.localService && /en[-_](US|GB|AU)/i.test(v.lang))
+        ?? voices.find(v => /en/i.test(v.lang))
+      if (best) utt.voice = best
+      window.speechSynthesis.speak(utt)
       startTypewriter()
     }
 
