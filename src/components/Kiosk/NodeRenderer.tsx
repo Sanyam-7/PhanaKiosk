@@ -156,8 +156,8 @@ const ID_SCALE_MIN = 0.7       // card may fill 70â€“115% of the frame (was 88â€
 const ID_SCALE_MAX = 1.15
 const ID_CENTER_TOL = 0.14      // was 0.07
 const ID_ASPECT_TOL = 0.18      // width/height scale mismatch = tilt (was 0.15)
-const ID_MOVE_TOL = 0.03
-const ID_STABLE_FRAMES = 6
+const ID_MOVE_TOL = 0.06
+const ID_STABLE_FRAMES = 4
 const ID_BLUR_MIN = 20
 const ID_BRIGHT_MIN = 60
 const ID_BRIGHT_MAX = 220
@@ -854,11 +854,8 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
     setReady(false)
     setIdAssist(false)
     setGuidance(initialGuidance)
-    // ID card: use rear camera on mobile so the user can point it at the card.
-    // Face: always front camera. Fall back progressively if constraints are rejected.
-    const facing = isIdCapture ? 'environment' : 'user'
     const constraintsList = [
-      { video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } } },
+      { video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } } },
       { video: { width: { ideal: 1280 }, height: { ideal: 720 } } },
       { video: true },
     ]
