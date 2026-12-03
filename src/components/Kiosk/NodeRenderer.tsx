@@ -453,10 +453,6 @@ function NumberPad({ onKey, withDone, doneDisabled, disabled }: {
 }
 
 // ── question_text ────────────────────────────────────────────────────────────
-// 'en' = explicit English → ElevenLabs won't flip to Hindi mid-transcription for Indian-accented speech.
-// Change to 'hi' for Hindi-primary kiosks, or 'auto' only if you need true language switching.
-const STT_LANG = 'en'
-
 const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504])
 
 type MicState = 'idle' | 'listening' | 'processing' | 'error' | 'unavailable'
@@ -615,7 +611,7 @@ function TextInput({ node, onAnswer, disabled, onMicStart }: Props) {
           try {
             const r = await fetch('/api/stt', {
               method: 'POST',
-              headers: { 'Content-Type': finalMime, 'X-Language': STT_LANG },
+              headers: { 'Content-Type': finalMime },
               body: blob,
               signal: ac.signal,
             })
@@ -654,10 +650,8 @@ function TextInput({ node, onAnswer, disabled, onMicStart }: Props) {
           }, 1200)
         } catch (err) {
           console.error('[STT]', err)
-          const msg = err instanceof Error ? err.message : 'Voice recognition failed — please type your answer.'
-          setMicState('error')
-          setMicMsg(msg)
-          setTimeout(() => { setMicState('idle'); setMicMsg('') }, 4000)
+          setMicState('unavailable')
+          setMicMsg('Voice isn\'t available, please type.')
         }
       }
 

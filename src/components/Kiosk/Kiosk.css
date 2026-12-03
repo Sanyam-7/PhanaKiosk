@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600&family=Noto+Sans+Devanagari:wght@400;500;600&family=Noto+Sans+Kannada:wght@400;500;600&display=swap');
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
@@ -28,7 +28,7 @@
   --k-shadow-sm:    0 1px 3px rgba(13,29,58,.06), 0 1px 2px rgba(13,29,58,.04);
   --k-shadow:       0 4px 12px rgba(13,29,58,.08), 0 2px 4px rgba(13,29,58,.04);
   --k-shadow-lg:    0 12px 32px rgba(13,29,58,.10), 0 4px 8px rgba(13,29,58,.05);
-  --k-font:         'DM Sans', system-ui, sans-serif;
+  --k-font:         'DM Sans', 'Noto Sans Devanagari', 'Noto Sans Kannada', system-ui, sans-serif;
   --k-radius:       12px;
   --k-radius-lg:    18px;
 }

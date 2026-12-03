@@ -1,6 +1,43 @@
-# React + TypeScript + Vite
+# Phana Kiosk
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+Hospital check-in kiosk built with React + TypeScript + Vite.
+
+## ElevenLabs TTS / STT
+
+Copy `.env.example` to `.env` and fill in your key:
+
+```
+ELEVENLABS_API_KEY=your_key_here
+```
+
+**Language detection** — the server (`/api/tts`) auto-detects the script from the text:
+- Kannada characters (U+0C80–U+0CFF) → `kn`, lang tag `kn-IN`
+- Devanagari characters (U+0900–U+097F) → `hi`, lang tag `hi-IN`
+- Otherwise → `en`, lang tag `en-IN`
+
+**TTS fallback chain** (server-side tiers 0–2, client-side tiers 3–4):
+
+| Tier | Voice | Model | Env var |
+|------|-------|-------|---------|
+| 0 | `ELEVENLABS_VOICE_ID` (Monika) | `ELEVENLABS_TTS_MODEL` | primary |
+| 1 | `ELEVENLABS_VOICE_ID` (Monika) | `ELEVENLABS_TTS_MODEL_FALLBACK` | — |
+| 2 | `ELEVENLABS_VOICE_ID_FALLBACK` (Anika) | `ELEVENLABS_TTS_MODEL` | — |
+| 3 | — | browser `speechSynthesis` (en-IN / hi-IN / kn-IN) | — |
+| 4 | — | typewriter only | — |
+
+A tier is skipped if its ElevenLabs model doesn't list the detected language (checked once at cold start). Failed tiers are circuit-broken for 60 s. The response header `X-TTS-Tier` shows which tier served the audio.
+
+**STT** — ElevenLabs Scribe auto-detects the language. No language code is sent. If Scribe returns an error the mic shows "Voice isn't available, please type" and the text field remains active.
+
+## Development
+
+```
+npm run dev    # Vite dev server + local TTS/STT middleware (uses .env)
+npm run build  # TypeScript check + Vite build
+npm run demo   # Demo mode — no API key required
+```
+
+---
 
 Currently, two official plugins are available:
 

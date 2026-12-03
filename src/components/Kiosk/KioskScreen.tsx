@@ -6,11 +6,18 @@ import type { SessionNode, SessionEnvelope, RequestLog } from '../../types'
 import NodeRenderer, { FaceScanLoader, type AnswerPayload } from './NodeRenderer'
 import './Kiosk.css'
 
-// ── Language config ───────────────────────────────────────────────────────────
-// Change to 'hi' (Hindi), 'kn' (Kannada), etc. — ElevenLabs Flash v2.5 supports
-// most languages; Scribe STT supports en, hi, fr, es, de, pt, it, pl, nl, tr, ar.
-// eleven_multilingual_v2 is required for non-English TTS (set ELEVENLABS_TTS_MODEL).
-export const KIOSK_LANG = 'en'
+// ── Script detection — mirrors api/tts.ts detectLang ─────────────────────────
+// Used for browser speechSynthesis fallback lang (en-IN / hi-IN / kn-IN)
+function detectLang(text: string): 'en' | 'hi' | 'kn' {
+  let hi = 0, kn = 0
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!
+    if (cp >= 0x0900 && cp <= 0x097F) hi++
+    else if (cp >= 0x0C80 && cp <= 0x0CFF) kn++
+  }
+  if (hi === 0 && kn === 0) return 'en'
+  return kn >= hi ? 'kn' : 'hi'
+}
 
 // ── ElevenLabs TTS (server-proxied) ──────────────────────────────────────────
 // ponytail: ArrayBuffer cache, capped at 50 entries — covers repeated messages, clears on reload
@@ -259,12 +266,17 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
       setTimeout(() => {
         if (cancelled) return
         const voices = synth.getVoices()
-        const best = voices.find(v => /samantha/i.test(v.name))
-          ?? voices.find(v => v.localService && /en[-_]US/i.test(v.lang))
-          ?? voices.find(v => /en/i.test(v.lang))
+        const script = detectLang(text)
+        const langTag = script === 'hi' ? 'hi-IN' : script === 'kn' ? 'kn-IN' : 'en-IN'
+        const best = script === 'en'
+          ? (voices.find(v => /samantha/i.test(v.name))
+              ?? voices.find(v => v.localService && /en[-_](IN|US)/i.test(v.lang))
+              ?? voices.find(v => /en/i.test(v.lang)))
+          : (voices.find(v => v.lang.startsWith(langTag.split('-')[0]))
+              ?? voices.find(v => /en/i.test(v.lang)))
         const utt = new SpeechSynthesisUtterance(text)
         utt.rate = 0.95
-        utt.lang = best?.lang ?? 'en-US'
+        utt.lang = langTag
         if (best) utt.voice = best
         synth.speak(utt)
         if (synth.paused) synth.resume()
@@ -329,7 +341,7 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
         const r = await fetch('/api/tts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text, lang: KIOSK_LANG }),
+          body: JSON.stringify({ text }),
           signal: ctrl.signal,
         })
         clearTimeout(fetchTimeout)

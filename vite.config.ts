@@ -11,9 +11,10 @@ export default defineConfig(({ mode }) => {
   // Local dev middleware for /api/tts and /api/stt so `npm run dev` works without vercel dev.
   // Uses ELEVENLABS_API_KEY from your local .env if present; falls back gracefully in the browser.
   const elKey = env.ELEVENLABS_API_KEY
-  const elVoice = env.ELEVENLABS_VOICE_ID || 'EaBs7G1VibMrNAuz2Na7'  // Monika Sogam
-  const elFallbackVoice = env.ELEVENLABS_FALLBACK_VOICE_ID || '90ipbRoKi4CpHXvKVtl0'  // Anika
-  const elModel = env.ELEVENLABS_TTS_MODEL || 'eleven_flash_v2_5'
+  const elVoice = env.ELEVENLABS_VOICE_ID || 'EaBs7G1VibMrNAuz2Na7'            // Monika
+  const elFallbackVoice = env.ELEVENLABS_VOICE_ID_FALLBACK || '90ipbRoKi4CpHXvKVtl0'  // Anika
+  const elModel = env.ELEVENLABS_TTS_MODEL || 'eleven_v3'
+  const elModelFallback = env.ELEVENLABS_TTS_MODEL_FALLBACK || 'eleven_v4_turbo'
 
   // Wrap async body so errors become 500 responses, not unhandled promise rejections
   const elevenlabsMiddleware: Connect.NextHandleFunction = (req, res, next) => {
@@ -29,23 +30,32 @@ export default defineConfig(({ mode }) => {
         const rawBody = Buffer.concat(chunks)
 
         if (req.url.startsWith('/api/tts')) {
-          let body: { text?: string; lang?: string }
+          let body: { text?: string }
           try { body = JSON.parse(rawBody.toString()) } catch { res.writeHead(400).end(); return }
-          const { text, lang } = body
+          const { text } = body
           if (!text) { res.writeHead(400).end(); return }
-          const ttsPayload = JSON.stringify({ text, model_id: elModel, language_code: lang ?? 'en', voice_settings: { stability: 0.5, similarity_boost: 0.75 } })
-          const tryTts = (vid: string) => fetch(`https://api.elevenlabs.io/v1/text-to-speech/${vid}/stream`, {
-            method: 'POST',
-            headers: { 'xi-api-key': elKey, 'Content-Type': 'application/json', Accept: 'audio/mpeg' },
-            body: ttsPayload,
-          })
-          let upstream = await tryTts(elVoice)
-          // Fallback to Anika if Monika not on this plan/account
-          if (!upstream.ok && elVoice !== elFallbackVoice) {
-            upstream.body?.cancel()
-            upstream = await tryTts(elFallbackVoice)
+          // Detect lang from script (mirrors api/tts.ts)
+          let hi = 0, kn = 0
+          for (const ch of text) { const cp = ch.codePointAt(0)!; if (cp >= 0x0900 && cp <= 0x097F) hi++; else if (cp >= 0x0C80 && cp <= 0x0CFF) kn++ }
+          const lang = (hi === 0 && kn === 0) ? 'en' : kn >= hi ? 'kn' : 'hi'
+          // Try tier 0 (primary voice + primary model), tier 1 (primary + fallback), tier 2 (fallback + primary)
+          const tiers = [
+            { voice: elVoice, model: elModel },
+            { voice: elVoice, model: elModelFallback },
+            { voice: elFallbackVoice, model: elModel },
+          ]
+          let upstream: Response | null = null
+          for (const tier of tiers) {
+            const payload = JSON.stringify({ text, model_id: tier.model, language_code: lang, voice_settings: { stability: 0.5, similarity_boost: 0.75 } })
+            const r = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${tier.voice}/stream`, {
+              method: 'POST',
+              headers: { 'xi-api-key': elKey, 'Content-Type': 'application/json', Accept: 'audio/mpeg' },
+              body: payload,
+            })
+            if (r.ok) { upstream = r; break }
+            r.body?.cancel()
           }
-          if (!upstream.ok) { res.writeHead(upstream.status).end(); return }
+          if (!upstream) { res.writeHead(503).end(); return }
           res.writeHead(200, { 'Content-Type': 'audio/mpeg' })
           if (upstream.body) {
             const reader = upstream.body.getReader()
