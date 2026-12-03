@@ -1267,9 +1267,7 @@ export default function NodeRenderer({ node, onAnswer, disabled, onAdvance }: Pr
   switch (node.type) {
     case 'question_text': {
       const { inbound_type, options } = node.input ?? {}
-      const msgText = node.messages.map(m => m.text).join(' ')
-      const isOtp = inbound_type === 'otp' || /otp has been sent/i.test(msgText)
-      if (isOtp) {
+      if (inbound_type === 'otp') {
         return <OtpInput node={node} onAnswer={onAnswer} disabled={disabled} />
       }
       if (inbound_type === 'single_select' && options?.length) {
