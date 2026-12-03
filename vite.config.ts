@@ -23,6 +23,8 @@ export default defineConfig(({ mode }) => {
         if (!req.url?.startsWith('/api/tts') && !req.url?.startsWith('/api/stt')) { next(); return }
 
         if (req.method !== 'POST') { res.writeHead(405).end(); return }
+        const devSecret = env.KIOSK_TTS_SECRET
+        if (devSecret && req.headers['x-kiosk-token'] !== devSecret) { res.writeHead(403).end(JSON.stringify({ error: 'forbidden' })); return }
         if (!elKey) { res.writeHead(503).end(JSON.stringify({ error: 'ELEVENLABS_API_KEY not set in dev .env' })); return }
 
         const chunks: Buffer[] = []

@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { authenticate } from './_auth'
 
 const MAX_AUDIO_BYTES = 10 * 1024 * 1024  // 10 MB
 
@@ -34,6 +35,8 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   const origin = (req.headers['origin'] ?? req.headers['referer'] ?? '') as string
   const allowed = process.env.ALLOWED_ORIGIN
   if (allowed && !origin.startsWith(allowed)) { res.writeHead(403).end(); return }
+
+  if (!await authenticate(req, res)) return
 
   const apiKey = process.env.ELEVENLABS_API_KEY
   if (!apiKey) { res.writeHead(500).end(JSON.stringify({ error: 'STT not configured' })); return }

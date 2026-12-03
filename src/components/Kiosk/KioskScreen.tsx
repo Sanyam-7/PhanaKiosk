@@ -338,9 +338,14 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
       }
 
       try {
+        const sess = storage.getSession()
+        const ttsHeaders: Record<string, string> = { 'Content-Type': 'application/json' }
+        if (sess) { ttsHeaders['X-Session-Id'] = sess.session_id; ttsHeaders['X-Api-Key'] = sess.api_key }
+        const kioskToken = import.meta.env.VITE_KIOSK_TTS_SECRET as string | undefined
+        if (kioskToken) ttsHeaders['X-Kiosk-Token'] = kioskToken
         const r = await fetch('/api/tts', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: ttsHeaders,
           body: JSON.stringify({ text }),
           signal: ctrl.signal,
         })

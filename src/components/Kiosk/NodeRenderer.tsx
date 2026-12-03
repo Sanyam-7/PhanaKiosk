@@ -611,9 +611,15 @@ function TextInput({ node, onAnswer, disabled, lang, onMicStart }: Props) {
           const ac = new AbortController()
           const timer = setTimeout(() => ac.abort(), 30_000)
           try {
+            const sess = storage.getSession()
+            const sttHeaders: Record<string, string> = { 'Content-Type': finalMime }
+            if (lang) sttHeaders['X-Language'] = lang
+            if (sess) { sttHeaders['X-Session-Id'] = sess.session_id; sttHeaders['X-Api-Key'] = sess.api_key }
+            const kioskToken = import.meta.env.VITE_KIOSK_TTS_SECRET as string | undefined
+            if (kioskToken) sttHeaders['X-Kiosk-Token'] = kioskToken
             const r = await fetch('/api/stt', {
               method: 'POST',
-              headers: { 'Content-Type': finalMime, ...(lang ? { 'X-Language': lang } : {}) },
+              headers: sttHeaders,
               body: blob,
               signal: ac.signal,
             })
