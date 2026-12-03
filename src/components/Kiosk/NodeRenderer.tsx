@@ -337,6 +337,8 @@ interface Props {
   node: SessionNode
   onAnswer: (answer: AnswerPayload) => void
   disabled: boolean
+  /** Language hint for STT — derived from the bot's current text script (en/hi/kn) */
+  lang?: string
   /** The session moved on without an answer from this screen (e.g. a file uploaded from the phone) */
   onAdvance?: (envelope: SessionEnvelope) => void
   /** Called when the user taps the mic — lets KioskScreen stop TTS before recording starts */
@@ -457,7 +459,7 @@ const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504])
 
 type MicState = 'idle' | 'listening' | 'processing' | 'error' | 'unavailable'
 
-function TextInput({ node, onAnswer, disabled, onMicStart }: Props) {
+function TextInput({ node, onAnswer, disabled, lang, onMicStart }: Props) {
   const [value, setValue] = useState('')
   const [micState, setMicState] = useState<MicState>('idle')
   const [micMsg, setMicMsg] = useState('')
@@ -611,7 +613,7 @@ function TextInput({ node, onAnswer, disabled, onMicStart }: Props) {
           try {
             const r = await fetch('/api/stt', {
               method: 'POST',
-              headers: { 'Content-Type': finalMime },
+              headers: { 'Content-Type': finalMime, ...(lang ? { 'X-Language': lang } : {}) },
               body: blob,
               signal: ac.signal,
             })
@@ -1540,7 +1542,7 @@ function OtpInput({ node, onAnswer, disabled }: Props) {
 }
 
 // ── main renderer ────────────────────────────────────────────────────────────
-export default function NodeRenderer({ node, onAnswer, disabled, onAdvance, onMicStart }: Props) {
+export default function NodeRenderer({ node, onAnswer, disabled, lang, onAdvance, onMicStart }: Props) {
   switch (node.type) {
     case 'question_text': {
       const { inbound_type, options } = node.input ?? {}
@@ -1552,7 +1554,7 @@ export default function NodeRenderer({ node, onAnswer, disabled, onAdvance, onMi
           onAnswer(a.type === 'option' ? { type: 'text', value: a.label ?? a.option_id } : a)
         return <OptionsInput node={node} onAnswer={textOnAnswer} disabled={disabled} />
       }
-      return <TextInput node={node} onAnswer={onAnswer} disabled={disabled} onMicStart={onMicStart} />
+      return <TextInput node={node} onAnswer={onAnswer} disabled={disabled} lang={lang} onMicStart={onMicStart} />
     }
     case 'question_options':
       return <OptionsInput node={node} onAnswer={onAnswer} disabled={disabled} />

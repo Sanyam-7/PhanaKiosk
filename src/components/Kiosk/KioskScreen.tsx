@@ -674,6 +674,7 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
                 onAdvance={onAdvance}
                 onMicStart={stopTTS}
                 disabled={submitting}
+                lang={detectLang(currentBotText)}
               />
             )}
           </div>
