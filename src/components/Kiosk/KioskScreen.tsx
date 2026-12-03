@@ -33,6 +33,27 @@ import './Kiosk.css'
 // Kick off model download immediately — by the time the first message arrives it's (partially) warm
 getKokoroTts()
 
+// Debug helper: open DevTools console on the device and call window.__ttsDebug()
+;(window as typeof window & { __ttsDebug?: () => void }).__ttsDebug = () => {
+  const s = window.speechSynthesis
+  console.log('voices:', s?.getVoices().length, '| speaking:', s?.speaking, '| paused:', s?.paused)
+}
+
+function unlockAudio() {
+  try {
+    const a = new Audio()
+    a.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA'
+    a.play().catch(() => {})
+  } catch { /* ignore */ }
+  try {
+    if (window.speechSynthesis) {
+      const u = new SpeechSynthesisUtterance(' ')
+      u.volume = 0
+      window.speechSynthesis.speak(u)
+    }
+  } catch { /* ignore */ }
+}
+
 type Screen = 'welcome' | 'loading' | 'flow' | 'ended' | 'error'
 type HistoryItem = { role: 'bot' | 'user'; text: string; imageUrl?: string; fileMime?: string; fileName?: string }
 
@@ -155,22 +176,9 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
 
   // ── Unlock audio on first user gesture (iOS/iPad autoplay policy) ───────
   useEffect(() => {
-    const unlock = () => {
-      const a = new Audio()
-      a.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA'
-      a.play().catch(() => {})
-      if (window.speechSynthesis) {
-        const u = new SpeechSynthesisUtterance('')
-        window.speechSynthesis.speak(u)
-        window.speechSynthesis.cancel()
-      }
-    }
-    window.addEventListener('touchstart', unlock, { once: true, passive: true })
-    window.addEventListener('pointerdown', unlock, { once: true, passive: true })
-    return () => {
-      window.removeEventListener('touchstart', unlock)
-      window.removeEventListener('pointerdown', unlock)
-    }
+    const events = ['touchend', 'pointerup', 'click'] as const
+    events.forEach(e => window.addEventListener(e, unlockAudio, { once: true, passive: true }))
+    return () => events.forEach(e => window.removeEventListener(e, unlockAudio))
   }, [])
 
   // ── Detect new bot messages when nodes change ────────────────────────────
@@ -229,23 +237,22 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
     const speakWithBrowser = () => {
       if (cancelled) return
       if (!window.speechSynthesis) { startTypewriter(); return }
-      window.speechSynthesis.cancel()
-      const speak = () => {
+      const synth = window.speechSynthesis
+      synth.cancel()
+      // iOS drops an utterance spoken immediately after cancel() — wait 100ms
+      setTimeout(() => {
         if (cancelled) return
-        const utt = new SpeechSynthesisUtterance(currentBotText)
-        utt.rate = 0.95
-        const voices = window.speechSynthesis.getVoices()
+        const voices = synth.getVoices()
         const best = voices.find(v => /samantha/i.test(v.name))
           ?? voices.find(v => v.localService && /en[-_]US/i.test(v.lang))
           ?? voices.find(v => /en/i.test(v.lang))
+        const utt = new SpeechSynthesisUtterance(currentBotText)
+        utt.rate = 0.95
+        utt.lang = best?.lang ?? 'en-US'
         if (best) utt.voice = best
-        window.speechSynthesis.speak(utt)
-      }
-      if (window.speechSynthesis.getVoices().length) {
-        speak()
-      } else {
-        window.speechSynthesis.onvoiceschanged = () => { speak(); window.speechSynthesis.onvoiceschanged = null }
-      }
+        synth.speak(utt)
+        if (synth.paused) synth.resume()
+      }, 100)
       startTypewriter()
     }
 
@@ -555,7 +562,7 @@ useEffect(() => {
           <div className="welcome-card">
             <h1 className="welcome-headline">Hello, welcome<br />to the hospital.</h1>
             <p className="welcome-sub">Touch the button below to begin your check-in.</p>
-            <button className="kiosk-begin-btn" onClick={startFlow} aria-label="Start check-in">
+            <button className="kiosk-begin-btn" onClick={() => { unlockAudio(); startFlow() }} aria-label="Start check-in">
               <TouchIcon />
             </button>
           </div>
