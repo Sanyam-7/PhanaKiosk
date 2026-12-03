@@ -226,12 +226,8 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
       next()
     }
 
-    // If model is already warm use a short fence; cold load keeps the full 800ms grace
-    const fallback = setTimeout(startTypewriter, _kokoroTts ? 50 : 800)
-
     const speakWithBrowser = () => {
       if (cancelled) return
-      clearTimeout(fallback)
       if (!window.speechSynthesis) { startTypewriter(); return }
       window.speechSynthesis.cancel()
       const speak = () => {
@@ -240,7 +236,6 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
         utt.rate = 0.95
         window.speechSynthesis.speak(utt)
       }
-      // iOS loads voices asynchronously — wait for them before speaking
       if (window.speechSynthesis.getVoices().length) {
         speak()
       } else {
@@ -248,6 +243,22 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
       }
       startTypewriter()
     }
+
+    // iOS/iPad cannot run Kokoro (WASM memory limits) — go straight to native speech,
+    // close to the user gesture so iOS doesn't block it
+    const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+    if (isIOS) {
+      speakWithBrowser()
+      return () => {
+        cancelled = true
+        if (twTimer) clearTimeout(twTimer)
+        window.speechSynthesis?.cancel()
+      }
+    }
+
+    // If model is already warm use a short fence; cold load keeps the full 800ms grace
+    const fallback = setTimeout(startTypewriter, _kokoroTts ? 50 : 800)
 
     getKokoroTts().then(async tts => {
       if (cancelled) return
