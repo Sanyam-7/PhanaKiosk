@@ -163,7 +163,6 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
         // Trigger voice list load and prime the engine — do NOT cancel, let it complete
         window.speechSynthesis.getVoices()
         const u = new SpeechSynthesisUtterance(' ')
-        u.volume = 0
         window.speechSynthesis.speak(u)
       }
     }
