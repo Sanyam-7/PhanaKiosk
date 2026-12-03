@@ -153,6 +153,26 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
     }
   }, [screen, resetIdleTimer, clearCountdown])
 
+  // ── Unlock audio on first user gesture (iOS/iPad autoplay policy) ───────
+  useEffect(() => {
+    const unlock = () => {
+      const a = new Audio()
+      a.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA'
+      a.play().catch(() => {})
+      if (window.speechSynthesis) {
+        const u = new SpeechSynthesisUtterance('')
+        window.speechSynthesis.speak(u)
+        window.speechSynthesis.cancel()
+      }
+    }
+    window.addEventListener('touchstart', unlock, { once: true, passive: true })
+    window.addEventListener('pointerdown', unlock, { once: true, passive: true })
+    return () => {
+      window.removeEventListener('touchstart', unlock)
+      window.removeEventListener('pointerdown', unlock)
+    }
+  }, [])
+
   // ── Detect new bot messages when nodes change ────────────────────────────
   useEffect(() => {
     if (processedGenRef.current >= nodesGenRef.current) return
@@ -212,10 +232,20 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
     const speakWithBrowser = () => {
       if (cancelled) return
       clearTimeout(fallback)
-      window.speechSynthesis?.cancel()
-      const utt = new SpeechSynthesisUtterance(currentBotText)
-      utt.rate = 0.95
-      window.speechSynthesis?.speak(utt)
+      if (!window.speechSynthesis) { startTypewriter(); return }
+      window.speechSynthesis.cancel()
+      const speak = () => {
+        if (cancelled) return
+        const utt = new SpeechSynthesisUtterance(currentBotText)
+        utt.rate = 0.95
+        window.speechSynthesis.speak(utt)
+      }
+      // iOS loads voices asynchronously — wait for them before speaking
+      if (window.speechSynthesis.getVoices().length) {
+        speak()
+      } else {
+        window.speechSynthesis.onvoiceschanged = () => { speak(); window.speechSynthesis.onvoiceschanged = null }
+      }
       startTypewriter()
     }
 
