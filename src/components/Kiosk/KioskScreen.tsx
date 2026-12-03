@@ -1,37 +1,46 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 
-// ── Kokoro TTS singleton (browser-local, no API calls) ───────────────────────
-type KokoroTts = { generate: (text: string, opts: { voice: string }) => Promise<{ toBlob: () => Blob }> }
-let _kokoroTts: KokoroTts | null = null
-let _kokoroPromise: Promise<KokoroTts | null> | null = null
-// ponytail: full-text blob cache — same message instant on replay, unbounded, clears on reload
-const _audioCache = new Map<string, Blob>()
-
-function getKokoroTts() {
-  if (_kokoroTts) return Promise.resolve(_kokoroTts)
-  if (_kokoroPromise) return _kokoroPromise
-  _kokoroPromise = (async () => {
-    try {
-      // eslint-disable-next-line @typescript-eslint/ban-ts-comment
-      // @ts-ignore
-      const { KokoroTTS } = await import(/* @vite-ignore */ 'https://cdn.jsdelivr.net/npm/kokoro-js/+esm')
-      _kokoroTts = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', { dtype: 'q8' })
-      return _kokoroTts
-    } catch {
-      return null
-    }
-  })()
-  return _kokoroPromise
-}
-
 import * as api from '../../api'
 import { storage } from '../../storage'
 import type { SessionNode, SessionEnvelope, RequestLog } from '../../types'
 import NodeRenderer, { FaceScanLoader, type AnswerPayload } from './NodeRenderer'
 import './Kiosk.css'
 
-// Kick off model download immediately — by the time the first message arrives it's (partially) warm
-getKokoroTts()
+// ── Language config ───────────────────────────────────────────────────────────
+// Change to 'hi' (Hindi), 'kn' (Kannada), etc. — ElevenLabs Flash v2.5 supports
+// most languages; Scribe STT supports en, hi, fr, es, de, pt, it, pl, nl, tr, ar.
+// eleven_multilingual_v2 is required for non-English TTS (set ELEVENLABS_TTS_MODEL).
+export const KIOSK_LANG = 'en'
+
+// ── ElevenLabs TTS (server-proxied) ──────────────────────────────────────────
+// ponytail: ArrayBuffer cache, capped at 50 entries — covers repeated messages, clears on reload
+const _ttsCache = new Map<string, ArrayBuffer>()
+
+function stripForTTS(text: string): string {
+  return text
+    .replace(/\*\*(.+?)\*\*/gs, '$1')
+    .replace(/\*(.+?)\*/gs, '$1')
+    .replace(/`(.+?)`/gs, '$1')
+    .replace(/#{1,6} /g, '')
+    .replace(/\[(.+?)\]\([^)]+\)/g, '$1')
+    .replace(/[_~>]/g, '')
+    .replace(/[\u{1F300}-\u{1FFFF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/gu, '')
+    .trim()
+}
+
+// Split long text at sentence boundaries for sequential TTS chunks
+function ttsChunks(text: string, maxLen = 400): string[] {
+  if (text.length <= maxLen) return [text]
+  const sentences = text.match(/[^.!?\n]+[.!?\n]*/g) ?? [text]
+  const out: string[] = []
+  let cur = ''
+  for (const s of sentences) {
+    if (cur.length + s.length > maxLen && cur) { out.push(cur.trim()); cur = s }
+    else cur += s
+  }
+  if (cur.trim()) out.push(cur.trim())
+  return out.length ? out : [text.slice(0, maxLen)]
+}
 
 // Debug helper: open DevTools console on the device and call window.__ttsDebug()
 ;(window as typeof window & { __ttsDebug?: () => void }).__ttsDebug = () => {
@@ -59,8 +68,8 @@ type HistoryItem = { role: 'bot' | 'user'; text: string; imageUrl?: string; file
 
 const IDLE_TIMEOUT_MS  = 150_000
 const COUNTDOWN_START  = 30
-const SCAN_FINISH_MS   = 1000   // how long the completed face-check (full ring, all ticks) stays before the next step
-const ARC_CIRCUMFERENCE = 2 * Math.PI * 24  // r=24 on 56×56 SVG
+const SCAN_FINISH_MS   = 1000
+const ARC_CIRCUMFERENCE = 2 * Math.PI * 24
 
 function answerText(a: AnswerPayload): string {
   if (a.type === 'text')   return a.value
@@ -73,7 +82,6 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
   const [nodes, setNodes]               = useState<SessionNode[]>([])
   const [errorMsg, setErrorMsg]         = useState('')
   const [countdown, setCountdown]       = useState<number | null>(null)
-  const [historyOpen, setHistoryOpen]    = useState(false)
   const [submitting, setSubmitting]     = useState(false)
 
   // typewriter + history
@@ -82,9 +90,9 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
   const [wordsShown, setWordsShown]       = useState(0)
   const [typewriterDone, setTypewriterDone] = useState(true)
   const [pendingFinal, setPendingFinal]   = useState(false)
-  const [scanPhotoUrl, setScanPhotoUrl]   = useState<string | null>(null)  // face photo being checked
-  const [scanDone, setScanDone]           = useState(false)                 // answer arrived: finish the loader
-  const [endText, setEndText]             = useState('')                    // last message, shown on the Thank-you page
+  const [scanPhotoUrl, setScanPhotoUrl]   = useState<string | null>(null)
+  const [scanDone, setScanDone]           = useState(false)
+  const [endText, setEndText]             = useState('')
   const lastBotTextRef                    = useRef('')
   useEffect(() => { if (currentBotText) lastBotTextRef.current = currentBotText }, [currentBotText])
   const scanRef                           = useRef<string | null>(null)
@@ -96,10 +104,6 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
     setScanDone(false)
   }, [])
 
-  // Each real API response increments nodesGen; processedGen tracks the last one
-  // the bot-message effect already handled. This fires on every new response
-  // regardless of whether node_ids changed, so normal progression, loops, and
-  // error retries all trigger the typewriter correctly.
   const nodesGenRef      = useRef(0)
   const processedGenRef  = useRef(0)
   const historyEndRef    = useRef<HTMLDivElement>(null)
@@ -111,6 +115,20 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
   const endResetTimer       = useRef<ReturnType<typeof setInterval> | undefined>(undefined)
   const countdownRef        = useRef(0)
 
+  // TTS control refs — written by the TTS effect, read by stopTTS()
+  const ttsAbortRef = useRef<AbortController | null>(null)
+  const ttsAudioRef = useRef<HTMLAudioElement | null>(null)
+
+  const stopTTS = useCallback(() => {
+    ttsAbortRef.current?.abort()
+    ttsAbortRef.current = null
+    if (ttsAudioRef.current) {
+      ttsAudioRef.current.pause()
+      ttsAudioRef.current = null
+    }
+    window.speechSynthesis?.cancel()
+  }, [])
+
   // ── Idle timer ───────────────────────────────────────────────────────────
   const clearCountdown = useCallback(() => {
     clearInterval(countdownInterval.current)
@@ -118,10 +136,11 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
   }, [])
 
   const resetToWelcome = useCallback(async () => {
-    clearInterval(endResetTimer.current)   // stop the Thank-you countdown too
+    clearInterval(endResetTimer.current)
     clearScan()
     clearCountdown()
     clearTimeout(idleTimer.current)
+    stopTTS()
     const sess = storage.getSession()
     if (sess) {
       try { await api.deleteSession(sess.session_id, sess.api_key) } catch { /* best-effort */ }
@@ -136,7 +155,7 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
     setPendingFinal(false)
     setEndText('')
     setScreen('welcome')
-  }, [clearCountdown, clearScan])
+  }, [clearCountdown, clearScan, stopTTS])
 
   const startCountdown = useCallback(() => {
     countdownRef.current = COUNTDOWN_START
@@ -192,7 +211,6 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
       else setTypewriterDone(true)
       if (nodes.some(n => n.type === 'end')) setPendingFinal(true)
     }
-    // Face check finished: let the ring complete and the last tick show, then move on
     if (scanRef.current) {
       setScanDone(true)
       clearTimeout(scanFinishTimer.current)
@@ -207,18 +225,16 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
   }, [nodes])
   useEffect(() => () => clearTimeout(scanFinishTimer.current), [])
 
-  // ── Word-by-word reveal + Kokoro TTS (synced) ─────────────────────────────────────
+  // ── Word-by-word reveal + ElevenLabs TTS (synced) ────────────────────────
   useEffect(() => {
     if (!currentBotText) return
     setWordsShown(0)
     setTypewriterDone(false)
 
     let cancelled = false
-    let audioEl: HTMLAudioElement | null = null
     let twTimer: ReturnType<typeof setTimeout> | null = null
     let started = false
 
-    // Words appear one by one (soft fade-up), paced roughly to speech: longer words wait longer.
     const words = splitWords(currentBotText)
     const startTypewriter = () => {
       if (started || cancelled) return
@@ -234,7 +250,7 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
       next()
     }
 
-    const speakWithBrowser = () => {
+    const speakWithBrowser = (text: string) => {
       if (cancelled) return
       if (!window.speechSynthesis) { startTypewriter(); return }
       const synth = window.speechSynthesis
@@ -246,7 +262,7 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
         const best = voices.find(v => /samantha/i.test(v.name))
           ?? voices.find(v => v.localService && /en[-_]US/i.test(v.lang))
           ?? voices.find(v => /en/i.test(v.lang))
-        const utt = new SpeechSynthesisUtterance(currentBotText)
+        const utt = new SpeechSynthesisUtterance(text)
         utt.rate = 0.95
         utt.lang = best?.lang ?? 'en-US'
         if (best) utt.voice = best
@@ -256,12 +272,17 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
       startTypewriter()
     }
 
-    // iOS/iPad and Safari cannot run Kokoro reliably — go straight to native speech
+    // iOS/iPad and Safari: ElevenLabs audio plays fine after the unlockAudio() on Begin
+    // but streaming fetch + blob URL sometimes stalls; use browser speech as safe fallback
     const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
       (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
     const isSafari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent)
+
+    const stripped = stripForTTS(currentBotText)
+    const chunks = ttsChunks(stripped)
+
     if (isIOS || isSafari) {
-      speakWithBrowser()
+      speakWithBrowser(stripped)
       return () => {
         cancelled = true
         if (twTimer) clearTimeout(twTimer)
@@ -269,46 +290,97 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
       }
     }
 
-    // If model is already warm use a short fence; cold load keeps the full 800ms grace
-    const fallback = setTimeout(startTypewriter, _kokoroTts ? 50 : 800)
+    const ctrl = new AbortController()
+    ttsAbortRef.current = ctrl
+    // 15s fetch timeout — ElevenLabs cold-start can be slow; 6s caused false aborts
+    const fetchTimeout = setTimeout(() => { console.warn('[TTS] fetch timeout'); ctrl.abort() }, 15_000)
 
-    getKokoroTts().then(async tts => {
-      if (cancelled) return
-      if (!tts) { speakWithBrowser(); return }
-      try {
-        let blob = _audioCache.get(currentBotText)
-        if (!blob) {
-          const audio = await tts.generate(currentBotText, { voice: 'af_heart' })
-          blob = audio.toBlob() as Blob
-          _audioCache.set(currentBotText, blob)
+    /**
+     * Play a blob URL and resolve when audio FINISHES (for sequential chunks).
+     * onStart fires as soon as playback begins — used to kick off the typewriter in sync.
+     */
+    const playUrl = (url: string, onStart?: () => void): Promise<boolean> =>
+      new Promise(resolve => {
+        if (cancelled || ctrl.signal.aborted) { URL.revokeObjectURL(url); resolve(false); return }
+        const audio = new Audio(url)
+        ttsAudioRef.current = audio
+        const done = (ok: boolean) => {
+          URL.revokeObjectURL(url)
+          if (ttsAudioRef.current === audio) ttsAudioRef.current = null
+          resolve(ok)
         }
-        if (cancelled) return
-        const url = URL.createObjectURL(blob)
-        audioEl = new Audio(url)
-        clearTimeout(fallback)
-        audioEl.play().catch(() => {})
-        audioEl.onended = () => URL.revokeObjectURL(url)
-        startTypewriter()
-      } catch { speakWithBrowser() }
-    })
+        audio.onended = () => done(true)
+        audio.onerror  = () => done(false)
+        audio.play()
+          .then(() => onStart?.())   // typewriter fires the moment audio starts
+          .catch(() => done(false))
+      })
+
+    const playChunk = async (text: string, onStart?: () => void): Promise<boolean> => {
+      if (cancelled || ctrl.signal.aborted) return false
+
+      const cached = _ttsCache.get(text)
+      if (cached) {
+        const url = URL.createObjectURL(new Blob([cached], { type: 'audio/mpeg' }))
+        return playUrl(url, onStart)
+      }
+
+      try {
+        const r = await fetch('/api/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text, lang: KIOSK_LANG }),
+          signal: ctrl.signal,
+        })
+        clearTimeout(fetchTimeout)
+        if (!r.ok || cancelled) return false
+        const buf = await r.arrayBuffer()
+        if (cancelled || ctrl.signal.aborted) return false
+
+        if (_ttsCache.size >= 50) { const k = _ttsCache.keys().next().value!; _ttsCache.delete(k) }
+        _ttsCache.set(text, buf)
+
+        const url = URL.createObjectURL(new Blob([buf], { type: 'audio/mpeg' }))
+        return playUrl(url, onStart)
+      } catch (e) {
+        clearTimeout(fetchTimeout)
+        if ((e as Error).name !== 'AbortError') console.error('[TTS]', e)
+        return false
+      }
+    }
+
+    ;(async () => {
+      // Pass startTypewriter as onStart → fires the instant audio begins, keeping voice+text in sync
+      const ok = await playChunk(chunks[0], startTypewriter)
+      if (!ok && !cancelled) { speakWithBrowser(stripped); return }
+      if (!ok) return
+      // Remaining chunks play sequentially (each awaits previous chunk's onended)
+      for (let i = 1; i < chunks.length && !cancelled; i++) {
+        await playChunk(chunks[i])
+      }
+    })()
 
     return () => {
       cancelled = true
-      clearTimeout(fallback)
+      clearTimeout(fetchTimeout)
+      ctrl.abort()
+      ttsAbortRef.current = null
       if (twTimer) clearTimeout(twTimer)
-      audioEl?.pause()
-      audioEl = null
+      if (ttsAudioRef.current) {
+        ttsAudioRef.current.pause()
+        ttsAudioRef.current.onended = null
+        ttsAudioRef.current.onerror = null
+        ttsAudioRef.current = null
+      }
       window.speechSynthesis?.cancel()
     }
   }, [currentBotText])
 
-  // ── Scroll history to bottom ─────────────────────────────────────────────
+  // ── Scroll history panel to bottom ──────────────────────────────────────
   useEffect(() => {
-    // setTimeout lets the camera overlay unmount and the history item paint
-    // before scrolling, so the photo is visible immediately after "Use This"
     const t = setTimeout(() => historyEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 50)
     return () => clearTimeout(t)
-  }, [history])
+  }, [history, currentBotText])
 
   // ── Trigger end after typewriter finishes ────────────────────────────────
   const triggerEnded = useCallback(() => {
@@ -335,20 +407,17 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
 
   useEffect(() => () => clearInterval(endResetTimer.current), [])
 
-const END_MESSAGE_DELAY_MS = 1200  // the last message is repeated on the Thank-you page, so move on sooner (was 3000)
+  const END_MESSAGE_DELAY_MS = 1200
 
-useEffect(() => {
-  if (typewriterDone && pendingFinal) {
-    const t = setTimeout(() => {
-      setPendingFinal(false)
-      triggerEnded()
-    }, END_MESSAGE_DELAY_MS)
-    return () => clearTimeout(t)
-  }
-}, [typewriterDone, pendingFinal, triggerEnded])
-
-  // ── Pre-warm Kokoro on mount so model is ready before first bot message ──
-  useEffect(() => { getKokoroTts() }, [])
+  useEffect(() => {
+    if (typewriterDone && pendingFinal) {
+      const t = setTimeout(() => {
+        setPendingFinal(false)
+        triggerEnded()
+      }, END_MESSAGE_DELAY_MS)
+      return () => clearTimeout(t)
+    }
+  }, [typewriterDone, pendingFinal, triggerEnded])
 
   // ── On mount: restore session ────────────────────────────────────────────
   useEffect(() => {
@@ -440,9 +509,6 @@ useEffect(() => {
       }
       clearScan()
       if (code === 'file_too_large' || code === 'invalid_file') {
-        // Recoverable: show error on the active node, don't leave the flow screen.
-        // The backend has already incremented its retry counter; the node stays
-        // active so the user can try a smaller file or the backend routes out.
         setNodes(prev => {
           if (!prev.length) return prev
           const last = prev[prev.length - 1]
@@ -464,9 +530,6 @@ useEffect(() => {
         setScreen('welcome')
         return
       }
-      // engine_error means the flow engine has no more nodes — treat as graceful end.
-      // This happens when the final node returns inbound_type != "none" so the session
-      // stays active, and the next continue call causes the engine to fail.
       if (code === 'engine_error') {
         storage.clearSession()
         triggerEnded()
@@ -503,9 +566,8 @@ useEffect(() => {
     .find(n => ['question_text', 'question_options', 'question_capture'].includes(n.type)) ?? null
 
   const onAnswer = useCallback((answer: AnswerPayload) => {
-    // push current bot message + user answer to history
+    stopTTS()
     const botEntry = currentBotText ? { role: 'bot' as const, text: currentBotText } : null
-    // Reuse the previewUrl created in NodeRenderer (already an object URL); avoids a second createObjectURL on the same File.
     const fileUrl  = answer.type === 'file' ? (answer.previewUrl ?? URL.createObjectURL(answer.file)) : undefined
     const fileMime = answer.type === 'file' ? answer.file.type : undefined
     const fileName = answer.type === 'file' ? answer.file.name : undefined
@@ -515,7 +577,6 @@ useEffect(() => {
       storage.setHistory(updated)
       return updated
     })
-    // Same rule NodeRenderer uses: camera capture that is not an ID card = face
     const ct = activeInputNode?.input?.capture_type
     const isFaceCapture = activeInputNode?.type === 'question_capture' && !!ct && ct !== 'file' && ct !== 'id'
     setScanPhotoUrl(answer.type === 'file' && isFaceCapture ? (fileUrl ?? null) : null)
@@ -525,7 +586,7 @@ useEffect(() => {
     idempotencyKey.current = crypto.randomUUID()
     pendingAnswer.current = answer
     sendAnswer(answer, idempotencyKey.current)
-  }, [currentBotText, sendAnswer, activeInputNode])
+  }, [currentBotText, sendAnswer, activeInputNode, stopTTS])
 
   const isIdle = countdown !== null && screen === 'flow'
 
@@ -535,15 +596,6 @@ useEffect(() => {
 
       {/* progress bar */}
       {(screen === 'loading' || submitting) && <div className="kiosk-progress" />}
-
-      {/* history toggle */}
-      <button
-        className="history-toggle"
-        onClick={() => setHistoryOpen(o => !o)}
-        aria-label={historyOpen ? 'Close history' : 'View history'}
-      >
-        {historyOpen ? '✕ History' : '☰ History'}
-      </button>
 
       {/* Start new session — visible mid-flow so staff can reset for next user */}
       {(screen === 'flow' || screen === 'ended' || screen === 'error') && (
@@ -579,38 +631,81 @@ useEffect(() => {
 
       {screen === 'flow' && (
         <div className="kiosk-flow">
-          {/* typewriter stage */}
-          <div className="kiosk-stage">
-            {currentBotText && (
-              <div className="typewriter-wrap">
-                <p className="typewriter-text" aria-label={currentBotText}>
-                  {splitWords(currentBotText).map((w, i) =>
-                    w === '\n'
-                      ? <br key={i} aria-hidden="true" />
-                      : <span key={i} aria-hidden="true">
-                          <span className={`tw-word${i < wordsShown ? ' is-in' : ''}`}>{w}</span>{' '}
-                        </span>
-                  )}
-                </p>
-              </div>
-            )}
-            {!currentBotText && scanPhotoUrl && <FaceScanLoader photoUrl={scanPhotoUrl} done={scanDone} />}
-            {submitting && !currentBotText && !scanPhotoUrl && (
-              <div className="kiosk-dots">
-                <span /><span /><span />
-              </div>
+          {/* ── main content ── */}
+          <div className="kiosk-main">
+            <div className="kiosk-stage">
+              {currentBotText && (
+                <div className="typewriter-wrap">
+                  <p className="typewriter-text" aria-label={currentBotText}>
+                    {splitWords(currentBotText).map((w, i) =>
+                      w === '\n'
+                        ? <br key={i} aria-hidden="true" />
+                        : <span key={i} aria-hidden="true">
+                            <span className={`tw-word${i < wordsShown ? ' is-in' : ''}`}>{w}</span>{' '}
+                          </span>
+                    )}
+                  </p>
+                </div>
+              )}
+              {!currentBotText && scanPhotoUrl && <FaceScanLoader photoUrl={scanPhotoUrl} done={scanDone} />}
+              {submitting && !currentBotText && !scanPhotoUrl && (
+                <div className="kiosk-dots">
+                  <span /><span /><span />
+                </div>
+              )}
+            </div>
+
+            {typewriterDone && activeInputNode && !pendingFinal && (
+              <NodeRenderer
+                node={activeInputNode}
+                onAnswer={onAnswer}
+                onAdvance={onAdvance}
+                onMicStart={stopTTS}
+                disabled={submitting}
+              />
             )}
           </div>
 
-          {/* node input — shown when typewriter done */}
-          {typewriterDone && activeInputNode && !pendingFinal && (
-            <NodeRenderer
-              node={activeInputNode}
-              onAnswer={onAnswer}
-              onAdvance={onAdvance}
-              disabled={submitting}
-            />
-          )}
+          {/* ── history panel (right side, always visible) ── */}
+          <aside className="kiosk-hist-panel" aria-label="Conversation history">
+            <div className="hist-panel-header">History</div>
+            {history.length === 0 && !currentBotText && (
+              <p className="hist-panel-empty">Your conversation will appear here.</p>
+            )}
+            {history.map((item, i) => (
+              <div key={i} className={`h-item h-${item.role}${item.imageUrl ? ' h-has-photo' : ''}`}>
+                {item.imageUrl && item.fileMime?.startsWith('image/')
+                  ? <div className="h-photo-wrap">
+                      <img className="h-photo" src={item.imageUrl} alt="" />
+                      <a className="h-photo-download" href={item.imageUrl}
+                        download={item.fileName ?? 'capture.jpg'} aria-label="Download photo">
+                        <svg viewBox="0 0 20 20" fill="currentColor" width="16" height="16">
+                          <path d="M10 3a.75.75 0 0 1 .75.75v7.19l2.47-2.47a.75.75 0 1 1 1.06 1.06l-3.75 3.75a.75.75 0 0 1-1.06 0L5.72 9.53a.75.75 0 0 1 1.06-1.06l2.47 2.47V3.75A.75.75 0 0 1 10 3ZM3.75 15a.75.75 0 0 0 0 1.5h12.5a.75.75 0 0 0 0-1.5H3.75Z"/>
+                        </svg>
+                      </a>
+                    </div>
+                  : item.imageUrl && item.fileMime?.startsWith('video/')
+                    ? <video className="h-video" src={item.imageUrl} controls playsInline />
+                    : item.imageUrl && item.fileMime?.startsWith('audio/')
+                      ? <audio className="h-audio" src={item.imageUrl} controls />
+                      : item.imageUrl && item.fileMime === 'application/pdf'
+                        ? <iframe className="h-pdf" src={item.imageUrl} title="PDF preview" />
+                        : item.fileMime
+                          ? <span className="h-file-badge">📎 {item.fileName || item.text}</span>
+                          : item.text}
+              </div>
+            ))}
+            {/* Live bot message — appears word-by-word as it's spoken */}
+            {currentBotText && (
+              <div className="h-item h-bot h-live" aria-live="polite">
+                {splitWords(currentBotText)
+                  .slice(0, wordsShown)
+                  .filter(w => w !== '\n')
+                  .join(' ')}
+              </div>
+            )}
+            <div ref={historyEndRef} />
+          </aside>
         </div>
       )}
 
@@ -666,50 +761,6 @@ useEffect(() => {
           </button>
         </div>
       )}
-
-      {/* history drawer */}
-      {historyOpen && (
-        <aside className="history-drawer" aria-label="Conversation history">
-          <div className="history-drawer-header">
-            <button
-              className="history-drawer-close"
-              onClick={() => setHistoryOpen(false)}
-              aria-label="Close history"
-            >
-              <svg viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true">
-                <path d="M15 5l-7 7 7 7" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-            </button>
-            <h2 className="history-drawer-title">History</h2>
-          </div>
-          {history.length === 0 && <p className="history-drawer-empty">No messages yet.</p>}
-          {history.map((item, i) => (
-            <div key={i} className={`h-item h-${item.role}${item.imageUrl ? ' h-has-photo' : ''}`}>
-              {item.imageUrl && item.fileMime?.startsWith('image/')
-                ? <div className="h-photo-wrap">
-                    <img className="h-photo" src={item.imageUrl} alt="" />
-                    <a className="h-photo-download" href={item.imageUrl}
-                      download={item.fileName ?? 'capture.jpg'} aria-label="Download photo">
-                      <svg viewBox="0 0 20 20" fill="currentColor" width="16" height="16">
-                        <path d="M10 3a.75.75 0 0 1 .75.75v7.19l2.47-2.47a.75.75 0 1 1 1.06 1.06l-3.75 3.75a.75.75 0 0 1-1.06 0L5.72 9.53a.75.75 0 0 1 1.06-1.06l2.47 2.47V3.75A.75.75 0 0 1 10 3ZM3.75 15a.75.75 0 0 0 0 1.5h12.5a.75.75 0 0 0 0-1.5H3.75Z"/>
-                      </svg>
-                    </a>
-                  </div>
-                : item.imageUrl && item.fileMime?.startsWith('video/')
-                  ? <video className="h-video" src={item.imageUrl} controls playsInline />
-                  : item.imageUrl && item.fileMime?.startsWith('audio/')
-                    ? <audio className="h-audio" src={item.imageUrl} controls />
-                    : item.imageUrl && item.fileMime === 'application/pdf'
-                      ? <iframe className="h-pdf" src={item.imageUrl} title="PDF preview" />
-                      : item.fileMime
-                        ? <span className="h-file-badge">📎 {item.fileName || item.text}</span>
-                        : item.text
-              }
-            </div>
-          ))}
-          <div ref={historyEndRef} />
-        </aside>
-      )}
     </div>
   )
 }
@@ -732,12 +783,11 @@ function splitWords(text: string): string[] {
   return tokens
 }
 
-// ~45 ms per character (close to the old typewriter pace), with a floor and a ceiling
 function wordDelay(word: string): number {
   return Math.min(420, Math.max(170, (word.length + 1) * 45))
 }
 
-// ── Touch icon (from the Mednet kiosk designs, "Touch SVG") ──────────────────
+// ── Touch icon ───────────────────────────────────────────────────────────────
 function TouchIcon() {
   return (
     <span className="touch-icon" aria-hidden="true">

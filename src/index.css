@@ -65,6 +65,7 @@ html { height: 100%; }
 body {
   margin: 0;
   height: 100%;
+  overflow: hidden;
   font-family: var(--cf-font);
   font-size: 14px;
   line-height: 1.5;
@@ -79,11 +80,12 @@ body {
 #root {
   width: 100%;
   max-width: 100%;
-  min-height: 100svh;
+  height: 100svh;      /* fixed height — min-height let #root grow beyond viewport */
   display: flex;
   flex-direction: column;
   text-align: left;
   border: none;
+  overflow: hidden;
 }
 
 h1, h2, h3, h4 {

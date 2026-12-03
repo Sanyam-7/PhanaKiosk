@@ -1,4 +1,8 @@
 {
+  "functions": {
+    "api/tts.ts": { "maxDuration": 30 },
+    "api/stt.ts": { "maxDuration": 60 }
+  },
   "rewrites": [
     { "source": "/proxy/qa/:path*",      "destination": "https://qa-api.txtbox.in/:path*" },
     { "source": "/proxy/staging/:path*", "destination": "https://api.txtbox.in/:path*" },

@@ -339,6 +339,8 @@ interface Props {
   disabled: boolean
   /** The session moved on without an answer from this screen (e.g. a file uploaded from the phone) */
   onAdvance?: (envelope: SessionEnvelope) => void
+  /** Called when the user taps the mic — lets KioskScreen stop TTS before recording starts */
+  onMicStart?: () => void
 }
 
 // ── On-screen keyboards (touch kiosk: there is no physical keyboard) ─────────
@@ -451,8 +453,18 @@ function NumberPad({ onKey, withDone, doneDisabled, disabled }: {
 }
 
 // ── question_text ────────────────────────────────────────────────────────────
-function TextInput({ node, onAnswer, disabled }: Props) {
+// 'en' = explicit English → ElevenLabs won't flip to Hindi mid-transcription for Indian-accented speech.
+// Change to 'hi' for Hindi-primary kiosks, or 'auto' only if you need true language switching.
+const STT_LANG = 'en'
+
+const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504])
+
+type MicState = 'idle' | 'listening' | 'processing' | 'error' | 'unavailable'
+
+function TextInput({ node, onAnswer, disabled, onMicStart }: Props) {
   const [value, setValue] = useState('')
+  const [micState, setMicState] = useState<MicState>('idle')
+  const [micMsg, setMicMsg] = useState('')
   const validation = node.input?.validation
 
   const hint = (() => {
@@ -473,11 +485,237 @@ function TextInput({ node, onAnswer, disabled }: Props) {
     : isPhone ? 'tel'
     : 'text'
 
+  const numeric = inputType === 'number' || isPhone
+
+  // ── Mic recording state ──────────────────────────────────────────────────
+  const streamRef        = useRef<MediaStream | null>(null)
+  const recorderRef      = useRef<MediaRecorder | null>(null)
+  const chunksRef        = useRef<Blob[]>([])
+  const vadIntervalRef   = useRef<ReturnType<typeof setInterval> | undefined>(undefined)
+  const silenceTimerRef  = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const maxTimerRef      = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const noSpeechTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const autoSubmitRef    = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const audioCtxRef      = useRef<AudioContext | null>(null)
+
+  const releaseMic = useCallback(() => {
+    clearInterval(vadIntervalRef.current)
+    clearTimeout(silenceTimerRef.current)
+    clearTimeout(maxTimerRef.current)
+    clearTimeout(noSpeechTimerRef.current)
+    audioCtxRef.current?.close().catch(() => {})
+    audioCtxRef.current = null
+    streamRef.current?.getTracks().forEach(t => t.stop())
+    streamRef.current = null
+    recorderRef.current = null
+  }, [])
+
+  // Cancel auto-submit when user edits the transcribed text
+  const handleValueChange = (v: string) => {
+    clearTimeout(autoSubmitRef.current)
+    setValue(v)
+  }
+
+  useEffect(() => () => { releaseMic(); clearTimeout(autoSubmitRef.current) }, [releaseMic])
+
+  // Reset mic state on node change (new question)
+  useEffect(() => {
+    releaseMic()
+    setMicState('idle')
+    setMicMsg('')
+  }, [node.node_id, releaseMic])
+
+  // Pause everything when tab hidden
+  useEffect(() => {
+    const onHide = () => {
+      if (recorderRef.current?.state === 'recording') stopMic()
+    }
+    document.addEventListener('visibilitychange', onHide)
+    return () => document.removeEventListener('visibilitychange', onHide)
+  })
+
+  const stopMic = useCallback(() => {
+    if (recorderRef.current?.state === 'recording') recorderRef.current.stop()
+    else releaseMic()
+  }, [releaseMic])
+
+  const startMic = useCallback(async () => {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setMicState('unavailable')
+      setMicMsg('Microphone not available on this device.')
+      return
+    }
+
+    onMicStart?.() // stop TTS before recording
+
+    try {
+      // Request noise suppression + echo cancellation — critical for noisy kiosk environments
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          sampleRate: { ideal: 16000 },  // ElevenLabs Scribe optimal input rate
+        },
+      })
+      streamRef.current = stream
+
+      // VAD via AnalyserNode
+      const ctx = new AudioContext()
+      audioCtxRef.current = ctx
+      // iOS: AudioContext starts suspended; must resume before analyser gets data
+      if (ctx.state === 'suspended') await ctx.resume().catch(() => {})
+      const src = ctx.createMediaStreamSource(stream)
+      const analyser = ctx.createAnalyser()
+      analyser.fftSize = 512
+      src.connect(analyser)
+      const freqData = new Uint8Array(analyser.frequencyBinCount)
+
+      // webm/opus is universal; ogg/opus for Firefox; mp4 as last resort (iOS Safari)
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/ogg;codecs=opus')
+          ? 'audio/ogg;codecs=opus'
+          : MediaRecorder.isTypeSupported('audio/mp4')
+            ? 'audio/mp4'
+            : ''
+
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : {})
+      recorderRef.current = recorder
+      chunksRef.current = []
+
+      recorder.ondataavailable = e => { if (e.data.size > 0) chunksRef.current.push(e.data) }
+
+      recorder.onstop = async () => {
+        releaseMic()
+        setMicState('processing')
+
+        if (chunksRef.current.length === 0) {
+          setMicState('error')
+          setMicMsg("No audio captured — please try again.")
+          setTimeout(() => { setMicState('idle'); setMicMsg('') }, 3000)
+          return
+        }
+
+        // Use actual recorder MIME; strip codec suffix (ElevenLabs rejects 'audio/webm;codecs=opus')
+        const finalMime = (recorder.mimeType || mimeType || 'audio/webm').split(';')[0].trim()
+        const blob = new Blob(chunksRef.current, { type: finalMime })
+
+        if (blob.size < 500) {
+          setMicState('error')
+          setMicMsg("I didn't catch that — please try again.")
+          setTimeout(() => { setMicState('idle'); setMicMsg('') }, 3000)
+          return
+        }
+
+        // Retry with exponential backoff for transient failures (rate limits, server errors)
+        const doSTT = async (attempt = 0): Promise<string> => {
+          const ac = new AbortController()
+          const timer = setTimeout(() => ac.abort(), 30_000)
+          try {
+            const r = await fetch('/api/stt', {
+              method: 'POST',
+              headers: { 'Content-Type': finalMime, 'X-Language': STT_LANG },
+              body: blob,
+              signal: ac.signal,
+            })
+            clearTimeout(timer)
+            if (!r.ok) {
+              if (RETRYABLE_STATUS.has(r.status) && attempt < 2) {
+                await new Promise(res => setTimeout(res, (attempt + 1) * 800))
+                return doSTT(attempt + 1)
+              }
+              let detail = ''
+              try { const j = await r.json() as { error?: string }; detail = j.error ?? '' } catch { /* ignore */ }
+              console.error('[STT]', r.status, detail)
+              throw new Error(`Voice error (${r.status}${detail ? ': ' + detail.slice(0, 120) : ''})`)
+            }
+            const { text } = (await r.json()) as { text: string }
+            return text ?? ''
+          } catch (err) {
+            clearTimeout(timer)
+            throw err
+          }
+        }
+
+        try {
+          const text = await doSTT()
+          if (!text.trim()) {
+            setMicState('error')
+            setMicMsg("I didn't catch that — please try again.")
+            setTimeout(() => { setMicState('idle'); setMicMsg('') }, 3000)
+            return
+          }
+          setValue(text.trim())
+          setMicState('idle')
+          setMicMsg('')
+          autoSubmitRef.current = setTimeout(() => {
+            onAnswer({ type: 'text', value: text.trim() })
+          }, 1200)
+        } catch (err) {
+          console.error('[STT]', err)
+          const msg = err instanceof Error ? err.message : 'Voice recognition failed — please type your answer.'
+          setMicState('error')
+          setMicMsg(msg)
+          setTimeout(() => { setMicState('idle'); setMicMsg('') }, 4000)
+        }
+      }
+
+      recorder.start(250) // 250ms chunks — fine-grained data for VAD
+      setMicState('listening')
+      setMicMsg('')
+
+      let speechDetected = false
+
+      // Abort early if no speech detected within 8s
+      noSpeechTimerRef.current = setTimeout(() => {
+        if (!speechDetected) stopMic()
+      }, 8000)
+
+      maxTimerRef.current = setTimeout(() => stopMic(), 30_000)
+
+      vadIntervalRef.current = setInterval(() => {
+        analyser.getByteFrequencyData(freqData)
+        const avg = freqData.reduce((a, b) => a + b, 0) / freqData.length
+        // Threshold 25 (vs old 15): avoids room noise triggering false speech detection
+        // Silence timeout 2500ms: tolerates natural pauses in Indian English speech
+        if (avg > 25) {
+          if (!speechDetected) {
+            speechDetected = true
+            clearTimeout(noSpeechTimerRef.current)
+          }
+          clearTimeout(silenceTimerRef.current)
+          silenceTimerRef.current = setTimeout(() => stopMic(), 2500)
+        }
+      }, 100)
+    } catch (err) {
+      releaseMic()
+      if ((err as Error).name === 'NotAllowedError' || (err as Error).name === 'NotFoundError') {
+        setMicState('unavailable')
+        setMicMsg('Microphone permission denied — please type your answer.')
+      } else {
+        setMicState('error')
+        setMicMsg('Could not start microphone.')
+        setTimeout(() => { setMicState('idle'); setMicMsg('') }, 3000)
+      }
+    }
+  }, [onAnswer, onMicStart, releaseMic, stopMic])
+
+  const toggleMic = () => {
+    clearTimeout(autoSubmitRef.current)
+    if (micState === 'listening') stopMic()
+    else if (micState !== 'processing' && micState !== 'unavailable') startMic()
+  }
+
+  const micAvailable = micState !== 'unavailable'
+
+  // ── Submit ───────────────────────────────────────────────────────────────
   const submit = () => {
+    clearTimeout(autoSubmitRef.current)
     if (value.trim()) onAnswer({ type: 'text', value: value.trim() })
   }
-  const numeric = inputType === 'number' || isPhone
   const onPadKey = (k: string) => {
+    clearTimeout(autoSubmitRef.current)
     if (k === 'done') submit()
     else if (k === 'back') setValue(v => v.slice(0, -1))
     else setValue(v => v + k)
@@ -491,14 +729,32 @@ function TextInput({ node, onAnswer, disabled }: Props) {
           className="k-text-field"
           type={inputType}
           value={value}
-          onChange={e => setValue(e.target.value)}
-          onKeyDown={e => e.key === 'Enter' && submit()}
+          onChange={e => handleValueChange(e.target.value)}
+          onKeyDown={e => { if (e.key === 'Enter') submit() }}
+          onFocus={() => clearTimeout(autoSubmitRef.current)}
           disabled={disabled}
-          placeholder="Type your answer…"
+          placeholder={micState === 'listening' ? 'Listening…' : micState === 'processing' ? 'Processing…' : 'Type your answer…'}
           aria-label="Answer"
           inputMode="none"
           autoFocus
         />
+        {/* Mic button — hidden for phone/number inputs where recording makes little sense */}
+        {micAvailable && !numeric && (
+          <button
+            type="button"
+            className={`k-mic-btn mic-${micState}`}
+            onClick={toggleMic}
+            disabled={disabled || micState === 'processing'}
+            aria-label={micState === 'listening' ? 'Stop recording' : 'Start voice input'}
+            title={micMsg || undefined}
+          >
+            {micState === 'listening'
+              ? <StopIcon />
+              : micState === 'processing'
+                ? <SpinnerIcon />
+                : <MicIcon />}
+          </button>
+        )}
         <button
           className="k-send-btn"
           onClick={submit}
@@ -510,18 +766,47 @@ function TextInput({ node, onAnswer, disabled }: Props) {
           </svg>
         </button>
       </div>
+      {/* mic level indicator while listening */}
+      {micState === 'listening' && <div className="k-mic-wave" aria-hidden="true"><span/><span/><span/><span/><span/></div>}
+      {micMsg && <p className="k-hint" role="status">{micMsg}</p>}
       {hint && <p className="k-hint">{hint}</p>}
       {numeric
         ? <NumberPad onKey={onPadKey} withDone doneDisabled={!value.trim()} disabled={disabled} />
         : <OnScreenKeyboard
             value={value}
-            onChange={setValue}
+            onChange={v => handleValueChange(v)}
             onDone={submit}
             doneDisabled={!value.trim()}
             disabled={disabled}
             autoCapital={node.input?.inbound_type !== 'email'}
           />}
     </div>
+  )
+}
+
+function MicIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" width="22" height="22" aria-hidden="true">
+      <rect x="9" y="2" width="6" height="12" rx="3" stroke="currentColor" strokeWidth="1.8"/>
+      <path d="M5 10a7 7 0 0 0 14 0" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/>
+      <line x1="12" y1="20" x2="12" y2="17" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/>
+      <line x1="9" y1="22" x2="15" y2="22" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/>
+    </svg>
+  )
+}
+function StopIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20" aria-hidden="true">
+      <rect x="5" y="5" width="14" height="14" rx="2"/>
+    </svg>
+  )
+}
+function SpinnerIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" width="20" height="20" aria-hidden="true" className="mic-spinner">
+      <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"
+        strokeDasharray="40 20" />
+    </svg>
   )
 }
 
@@ -1261,7 +1546,7 @@ function OtpInput({ node, onAnswer, disabled }: Props) {
 }
 
 // ── main renderer ────────────────────────────────────────────────────────────
-export default function NodeRenderer({ node, onAnswer, disabled, onAdvance }: Props) {
+export default function NodeRenderer({ node, onAnswer, disabled, onAdvance, onMicStart }: Props) {
   switch (node.type) {
     case 'question_text': {
       const { inbound_type, options } = node.input ?? {}
@@ -1273,7 +1558,7 @@ export default function NodeRenderer({ node, onAnswer, disabled, onAdvance }: Pr
           onAnswer(a.type === 'option' ? { type: 'text', value: a.label ?? a.option_id } : a)
         return <OptionsInput node={node} onAnswer={textOnAnswer} disabled={disabled} />
       }
-      return <TextInput node={node} onAnswer={onAnswer} disabled={disabled} />
+      return <TextInput node={node} onAnswer={onAnswer} disabled={disabled} onMicStart={onMicStart} />
     }
     case 'question_options':
       return <OptionsInput node={node} onAnswer={onAnswer} disabled={disabled} />
