@@ -244,11 +244,11 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
       startTypewriter()
     }
 
-    // iOS/iPad cannot run Kokoro (WASM memory limits) — go straight to native speech,
-    // close to the user gesture so iOS doesn't block it
+    // iOS/iPad and Safari cannot run Kokoro reliably — go straight to native speech
     const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
       (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
-    if (isIOS) {
+    const isSafari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent)
+    if (isIOS || isSafari) {
       speakWithBrowser()
       return () => {
         cancelled = true

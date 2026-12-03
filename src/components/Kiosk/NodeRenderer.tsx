@@ -854,10 +854,11 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
     setReady(false)
     setIdAssist(false)
     setGuidance(initialGuidance)
-    // Try progressively relaxed constraints — some browsers/devices reject facingMode
-    // or specific resolutions even when a camera is present.
+    // ID card: use rear camera on mobile so the user can point it at the card.
+    // Face: always front camera. Fall back progressively if constraints are rejected.
+    const facing = isIdCapture ? 'environment' : 'user'
     const constraintsList = [
-      { video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } } },
+      { video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } } },
       { video: { width: { ideal: 1280 }, height: { ideal: 720 } } },
       { video: true },
     ]
