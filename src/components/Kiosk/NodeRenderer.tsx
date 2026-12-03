@@ -806,13 +806,13 @@ function SpinnerIcon() {
   )
 }
 
-// ── Single-option: auto-submits after 2.5 s (needs its own component for hooks) ──
+// ── Single-option: auto-submits after 4.5 s (needs its own component for hooks) ──
 function SingleOptionInput({ node, onAnswer, disabled }: Props) {
   const opt = node.input!.options![0]
   const submit = useCallback(() => onAnswer({ type: 'option', option_id: opt.id, label: opt.label }), [opt.id, opt.label, onAnswer])
   useEffect(() => {
     if (disabled) return
-    const t = setTimeout(submit, 2500)
+    const t = setTimeout(submit, 4500)
     return () => clearTimeout(t)
   }, [submit, disabled])
   return (
