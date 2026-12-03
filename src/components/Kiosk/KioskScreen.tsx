@@ -234,6 +234,11 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
         if (cancelled) return
         const utt = new SpeechSynthesisUtterance(currentBotText)
         utt.rate = 0.95
+        const voices = window.speechSynthesis.getVoices()
+        const best = voices.find(v => /samantha/i.test(v.name))
+          ?? voices.find(v => v.localService && /en[-_]US/i.test(v.lang))
+          ?? voices.find(v => /en/i.test(v.lang))
+        if (best) utt.voice = best
         window.speechSynthesis.speak(utt)
       }
       if (window.speechSynthesis.getVoices().length) {
