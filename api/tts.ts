@@ -1,5 +1,36 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { authenticate } from './_auth'
+
+// ── Auth: session validation + optional shared secret ────────────────────────
+const _authCache = new Map<string, { ok: boolean; until: number }>()
+
+async function authenticate(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+  const secret = process.env.KIOSK_TTS_SECRET
+  if (secret && req.headers['x-kiosk-token'] !== secret) {
+    res.writeHead(403).end(JSON.stringify({ error: 'forbidden' })); return false
+  }
+  const sid = req.headers['x-session-id'] as string | undefined
+  const key = req.headers['x-api-key']   as string | undefined
+  if (!sid || !key) {
+    res.writeHead(403).end(JSON.stringify({ error: 'session required' })); return false
+  }
+  const ck = `${sid}:${key}`
+  const hit = _authCache.get(ck)
+  if (hit && Date.now() < hit.until) {
+    if (!hit.ok) { res.writeHead(403).end(JSON.stringify({ error: 'invalid session' })); return false }
+    return true
+  }
+  const base = process.env.CONV_API_BASE ?? 'https://qa-api.txtbox.in'
+  try {
+    const r = await fetch(`${base}/v2/guided-conv/flow-session/${sid}`, { headers: { apiKey: key } })
+    if (_authCache.size > 500) { const now = Date.now(); for (const [k, v] of _authCache) if (v.until < now) _authCache.delete(k) }
+    _authCache.set(ck, { ok: r.ok, until: Date.now() + 60_000 })
+    if (!r.ok) { res.writeHead(403).end(JSON.stringify({ error: 'invalid session' })); return false }
+    return true
+  } catch {
+    if (process.env.NODE_ENV !== 'production') return true
+    res.writeHead(503).end(JSON.stringify({ error: 'auth unavailable' })); return false
+  }
+}
 
 const EL = 'https://api.elevenlabs.io/v1'
 const MAX_TEXT = 500
