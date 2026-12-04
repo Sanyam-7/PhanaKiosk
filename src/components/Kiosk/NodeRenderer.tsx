@@ -1328,7 +1328,7 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
             <path d="M15 3H9L7 5H4a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-3l-2-2Z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round"/>
             <circle cx="12" cy="12" r="3.5" stroke="currentColor" strokeWidth="1.8"/>
           </svg>
-          {isIdCapture ? 'Scan ID Card' : 'Open Camera'}
+          {isIdCapture ? 'Scan ID Card' : <span lang="kn">ಕ್ಯಾಮೆರಾ ತೆರೆಯಿರಿ</span>}
         </button>
       </div>
     )

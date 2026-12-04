@@ -140,6 +140,15 @@
   margin-bottom: clamp(12px, 2vw, 20px);
 }
 
+/* Kannada: taller glyphs with vowel signs above/below — needs more line height,
+   no negative tracking, and slightly smaller size since words run wider */
+.welcome-card:lang(kn) .welcome-headline {
+  font-size: clamp(1.8rem, 5.2vw, 3.75rem);
+  line-height: 1.4;
+  letter-spacing: 0;
+}
+.welcome-card:lang(kn) .welcome-sub { line-height: 1.8; }
+
 .welcome-sub {
   font-size: clamp(0.9rem, 1.8vw, 1.1rem);
   font-weight: 400;
