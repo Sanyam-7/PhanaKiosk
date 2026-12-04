@@ -614,7 +614,12 @@ function TextInput({ node, onAnswer, disabled, lang, onMicStart }: Props) {
             const sess = storage.getSession()
             const sttHeaders: Record<string, string> = { 'Content-Type': finalMime }
             if (lang) sttHeaders['X-Language'] = lang
-            if (sess) { sttHeaders['X-Session-Id'] = sess.session_id; sttHeaders['X-Api-Key'] = sess.api_key }
+            if (sess) {
+              sttHeaders['X-Session-Id'] = sess.session_id
+              sttHeaders['X-Api-Key'] = sess.api_key
+              sttHeaders['X-User-Id'] = sess.user_id || storage.getUserId()
+              sttHeaders['X-Env'] = getActiveEnv()
+            }
             const kioskToken = import.meta.env.VITE_KIOSK_TTS_SECRET as string | undefined
             if (kioskToken) sttHeaders['X-Kiosk-Token'] = kioskToken
             const r = await fetch('/api/stt', {

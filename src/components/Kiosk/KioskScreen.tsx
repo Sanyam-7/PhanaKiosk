@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 
 import * as api from '../../api'
 import { storage } from '../../storage'
+import { getActiveEnv } from '../../config'
 import type { SessionNode, SessionEnvelope, RequestLog } from '../../types'
 import NodeRenderer, { FaceScanLoader, type AnswerPayload } from './NodeRenderer'
 import './Kiosk.css'
@@ -55,11 +56,20 @@ function ttsChunks(text: string, maxLen = 400): string[] {
   console.log('voices:', s?.getVoices().length, '| speaking:', s?.speaking, '| paused:', s?.paused)
 }
 
+// iOS unlocks playback per <audio> element, only inside a user gesture. A fresh
+// `new Audio()` created after an async fetch is NOT unlocked, so we keep one shared
+// element, unlock it on the first tap, and reuse it for every TTS chunk.
+const _ttsAudio: HTMLAudioElement | null = typeof Audio !== 'undefined' ? new Audio() : null
+_ttsAudio?.setAttribute('playsinline', '')
+
 function unlockAudio() {
   try {
-    const a = new Audio()
-    a.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA'
-    a.play().catch(() => {})
+    if (_ttsAudio) {
+      _ttsAudio.onended = null
+      _ttsAudio.onerror = null
+      _ttsAudio.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA'
+      _ttsAudio.play().catch(() => {})
+    }
   } catch { /* ignore */ }
   try {
     if (window.speechSynthesis) {
@@ -284,23 +294,8 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
       startTypewriter()
     }
 
-    // iOS/iPad and Safari: ElevenLabs audio plays fine after the unlockAudio() on Begin
-    // but streaming fetch + blob URL sometimes stalls; use browser speech as safe fallback
-    const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
-      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
-    const isSafari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent)
-
     const stripped = stripForTTS(currentBotText)
     const chunks = ttsChunks(stripped)
-
-    if (isIOS || isSafari) {
-      speakWithBrowser(stripped)
-      return () => {
-        cancelled = true
-        if (twTimer) clearTimeout(twTimer)
-        window.speechSynthesis?.cancel()
-      }
-    }
 
     const ctrl = new AbortController()
     ttsAbortRef.current = ctrl
@@ -314,7 +309,9 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
     const playUrl = (url: string, onStart?: () => void): Promise<boolean> =>
       new Promise(resolve => {
         if (cancelled || ctrl.signal.aborted) { URL.revokeObjectURL(url); resolve(false); return }
-        const audio = new Audio(url)
+        // Reuse the gesture-unlocked shared element (required on iOS/Safari)
+        const audio = _ttsAudio ?? new Audio()
+        audio.src = url
         ttsAudioRef.current = audio
         const done = (ok: boolean) => {
           URL.revokeObjectURL(url)
@@ -340,7 +337,12 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
       try {
         const sess = storage.getSession()
         const ttsHeaders: Record<string, string> = { 'Content-Type': 'application/json' }
-        if (sess) { ttsHeaders['X-Session-Id'] = sess.session_id; ttsHeaders['X-Api-Key'] = sess.api_key }
+        if (sess) {
+          ttsHeaders['X-Session-Id'] = sess.session_id
+          ttsHeaders['X-Api-Key'] = sess.api_key
+          ttsHeaders['X-User-Id'] = sess.user_id || storage.getUserId()
+          ttsHeaders['X-Env'] = getActiveEnv()
+        }
         const kioskToken = import.meta.env.VITE_KIOSK_TTS_SECRET as string | undefined
         if (kioskToken) ttsHeaders['X-Kiosk-Token'] = kioskToken
         const r = await fetch('/api/tts', {
