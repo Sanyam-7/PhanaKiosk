@@ -634,10 +634,11 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
 
       {screen === 'welcome' && (
         <div className="kiosk-welcome">
-          <div className="welcome-card" lang="kn">
-            <h1 className="welcome-headline">ಸರ್ಕಾರಿ ವೈದ್ಯಕೀಯ<br />ಆಸ್ಪತ್ರೆಗೆ ಸ್ವಾಗತ.</h1>
-            <p className="welcome-sub">ನಿಮ್ಮ ಚೆಕ್-ಇನ್ ಪ್ರಾರಂಭಿಸಲು ಕೆಳಗಿನ ಬಟನ್ ಒತ್ತಿರಿ.</p>
-            <button className="kiosk-begin-btn" onClick={() => { unlockAudio(); startFlow() }} aria-label="ಚೆಕ್-ಇನ್ ಪ್ರಾರಂಭಿಸಿ">
+          {/* Bilingual: Kannada primary, English secondary under each line */}
+          <div className="welcome-card">
+            <h1 className="welcome-headline" lang="kn">ಸರ್ಕಾರಿ ವೈದ್ಯಕೀಯ<br />ಆಸ್ಪತ್ರೆಗೆ ಸ್ವಾಗತ.</h1>
+            <p className="welcome-headline-en" lang="en">Welcome to the Government Medical Hospital.</p>
+            <button className="kiosk-begin-btn" onClick={() => { unlockAudio(); startFlow() }} aria-label="ಚೆಕ್-ಇನ್ ಪ್ರಾರಂಭಿಸಿ / Start check-in">
               <TouchIcon />
             </button>
           </div>

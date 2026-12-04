@@ -142,19 +142,20 @@
 
 /* Kannada: taller glyphs with vowel signs above/below — needs more line height,
    no negative tracking, and slightly smaller size since words run wider */
-.welcome-card:lang(kn) .welcome-headline {
+.welcome-headline:lang(kn) {
   font-size: clamp(1.8rem, 5.2vw, 3.75rem);
   line-height: 1.4;
   letter-spacing: 0;
+  margin-bottom: clamp(6px, 1vw, 10px);
 }
-.welcome-card:lang(kn) .welcome-sub { line-height: 1.8; }
 
-.welcome-sub {
-  font-size: clamp(0.9rem, 1.8vw, 1.1rem);
-  font-weight: 400;
+/* English line under the Kannada headline — secondary, clearly readable */
+.welcome-headline-en {
+  font-size: clamp(1.1rem, 2.6vw, 1.75rem);
+  font-weight: 500;
+  line-height: 1.3;
   color: var(--k-text-dim);
-  line-height: 1.65;
-  margin-bottom: clamp(28px, 5vw, 52px);
+  margin-bottom: clamp(28px, 5vw, 52px);  /* gap before the begin button */
 }
 
 .kiosk-begin-btn {

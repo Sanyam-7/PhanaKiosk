@@ -1013,7 +1013,7 @@ const FACE_COUNTDOWN_FROM = 3   // seconds counted down on screen before the fac
 
 const MAX_RETAKES = 3
 
-function CaptureInput({ node, onAnswer, disabled }: Props) {
+function CaptureInput({ node, onAnswer, disabled, lang }: Props) {
   const [phase, setPhase] = useState<CapturePhase>('consent')
   const [guidance, setGuidance] = useState('')
   const [ready, setReady] = useState(false)
@@ -1328,7 +1328,8 @@ function CaptureInput({ node, onAnswer, disabled }: Props) {
             <path d="M15 3H9L7 5H4a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-3l-2-2Z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round"/>
             <circle cx="12" cy="12" r="3.5" stroke="currentColor" strokeWidth="1.8"/>
           </svg>
-          {isIdCapture ? 'Scan ID Card' : <span lang="kn">ಕ್ಯಾಮೆರಾ ತೆರೆಯಿರಿ</span>}
+          {/* Label follows the bot message's script: Kannada text → Kannada, fully English → English */}
+          {isIdCapture ? 'Scan ID Card' : lang === 'kn' ? <span lang="kn">ಕ್ಯಾಮೆರಾ ತೆರೆಯಿರಿ</span> : 'Open Camera'}
         </button>
       </div>
     )
@@ -1574,7 +1575,7 @@ export default function NodeRenderer({ node, onAnswer, disabled, lang, onAdvance
       if (!ct || ct === 'file') {
         return <FileInput node={node} onAnswer={onAnswer} disabled={disabled} onAdvance={onAdvance} />
       }
-      return <CaptureInput node={node} onAnswer={onAnswer} disabled={disabled} />
+      return <CaptureInput node={node} onAnswer={onAnswer} disabled={disabled} lang={lang} />
     }
     default:
       return null
