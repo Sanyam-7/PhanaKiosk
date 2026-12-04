@@ -319,10 +319,10 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
           resolve(ok)
         }
         audio.onended = () => done(true)
-        audio.onerror  = () => done(false)
+        audio.onerror  = () => { console.warn('[TTS] audio element error', audio.error?.code, audio.error?.message); done(false) }
         audio.play()
           .then(() => onStart?.())   // typewriter fires the moment audio starts
-          .catch(() => done(false))
+          .catch(e => { console.warn('[TTS] play() rejected:', (e as Error).name, (e as Error).message); done(false) })
       })
 
     const playChunk = async (text: string, onStart?: () => void): Promise<boolean> => {
@@ -352,7 +352,11 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
           signal: ctrl.signal,
         })
         clearTimeout(fetchTimeout)
-        if (!r.ok || cancelled) return false
+        if (cancelled) return false
+        if (!r.ok) {
+          console.warn('[TTS] /api/tts', r.status, await r.text().catch(() => ''))
+          return false
+        }
         const buf = await r.arrayBuffer()
         if (cancelled || ctrl.signal.aborted) return false
 
@@ -371,7 +375,7 @@ export default function KioskScreen({ logs: _logs }: { logs: RequestLog[] }) {
     ;(async () => {
       // Pass startTypewriter as onStart → fires the instant audio begins, keeping voice+text in sync
       const ok = await playChunk(chunks[0], startTypewriter)
-      if (!ok && !cancelled) { speakWithBrowser(stripped); return }
+      if (!ok && !cancelled) { console.warn('[TTS] ElevenLabs failed → browser voice fallback'); speakWithBrowser(stripped); return }
       if (!ok) return
       // Remaining chunks play sequentially (each awaits previous chunk's onended)
       for (let i = 1; i < chunks.length && !cancelled; i++) {
